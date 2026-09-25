@@ -78,6 +78,10 @@
 #define SYN_MAC_TS_INGR_CORR_SNS	0x0d68
 #define SYN_MAC_TS_EGR_CORR_SNS		0x0d6c
 #define SYN_MAC_PPS_CTL			0x0d70
+#define SYN_MAC_PPS0_TARGET_TIME_SECS	0x0d80	/* MAC_PPS0_Target_Time_Seconds */
+#define SYN_MAC_PPS0_TARGET_TIME_NSECS	0x0d84	/* MAC_PPS0_Target_Time_Nanoseconds */
+#define SYN_MAC_PPS0_INTERVAL		0x0d88	/* MAC_PPS0_Interval */
+#define SYN_MAC_PPS0_WIDTH		0x0d8c	/* MAC_PPS0_Width */
 #define SYN_MAC_MMC_CTL			0x0800
 #define SYN_MAC_MMC_RX_INT		0x0804
 #define SYN_MAC_MMC_TX_INT		0x0808
@@ -273,6 +277,15 @@
 #define SYN_MAC_PPS_CTL_TRGTMODSEL0_MASK 0x00000060	/* Target Time Register Mode for PPS0 Output */
 #define SYN_MAC_PPS_CTL_TRGTMODSEL0_SHIFT 5
 #define SYN_MAC_PPS_CTL_PPSCTRL0_1HZ	0x00000001	/* PPSCTRL0=1: binary rollover 2Hz, digital rollover 1Hz */
+#define SYN_MAC_PPS_CTL_TRGTMODSEL0_PPS_ONLY	0x3	/* TRGTMODSEL0=11: Target Time used for PPS start/stop only */
+
+/* PPSCMD0 (bits 3:0 of MAC_PPS_Control when PPSEN0=1) - Flexible PPS commands */
+#define SYN_MAC_PPS_CTL_PPSCMD0_START_TRAIN	0x2	/* PPSCMD0=0010: Start pulse train at Target Time */
+#define SYN_MAC_PPS_CTL_PPSCMD0_STOP_IMMED	0x5	/* PPSCMD0=0101: Stop pulse train immediately */
+
+/* SYN_MAC_PPS0_TARGET_TIME_NSECS (MAC_PPS0_Target_Time_Nanoseconds) Bit definitions */
+#define SYN_MAC_PPS0_TARGET_TIME_NSECS_TRGTBUSY0	0x80000000	/* PPS0 Target Time Register Busy */
+#define SYN_MAC_PPS0_TARGET_TIME_NSECS_MASK	0x7FFFFFFF	/* Target Time Nanoseconds */
 
 /*
  *

@@ -23,15 +23,148 @@
 #include <linux/debugfs.h>
 #include <linux/seq_file.h>
 #include <linux/time.h>
+#include <linux/timekeeping.h>
 #include <fal/fal_port_ctrl.h>
 #include "nss_dp_api_if.h"
 #include "nss_dp_hal_if.h"
+#include "nss_dp_ptp.h"
 #include "syn_dev.h"
 #include "edma.h"
 
 /* Global singleton platform manager */
 static struct syn_ptp_platform_mgr *g_platform_mgr = NULL;
 static DEFINE_MUTEX(platform_mgr_mutex);
+
+/*
+ * PPS_IN/PPS_OUT interrupt callback and its private data, registered by
+ * another driver. Both are published together through a single RCU
+ * pointer so the IRQ handler never pairs a callback with another
+ * registration's private data.
+ */
+struct nss_dp_ptp_pps_cb_info {
+	nss_dp_ptp_pps_cb_t cb;		/* Registered callback */
+	void *app_data;			/* Private data passed back to cb */
+};
+
+/*
+ * Registration slot for one PPS signal. info is only rewritten while
+ * active is unpublished and all readers have finished.
+ */
+struct nss_dp_ptp_pps_cb_slot {
+	struct nss_dp_ptp_pps_cb_info info;		/* Callback storage */
+	struct nss_dp_ptp_pps_cb_info __rcu *active;	/* Pointer read by IRQ handler */
+};
+
+/*
+ * PPS callback registrations. Kept outside the platform manager so they
+ * do not depend on XGMAC probe order and survive XGMAC unbind/rebind.
+ */
+static struct nss_dp_ptp_pps_cbs {
+	struct mutex lock;			/* Serializes register/unregister */
+	struct nss_dp_ptp_pps_cb_slot pps_in;	/* PPS_IN callback */
+	struct nss_dp_ptp_pps_cb_slot pps_out;	/* PPS_OUT callback */
+} nss_dp_ptp_pps_cbs_g = {
+	.lock = __MUTEX_INITIALIZER(nss_dp_ptp_pps_cbs_g.lock),
+};
+
+/*
+ * syn_ptp_pps_cb_set()
+ *	Set or clear the callback of a PPS registration slot.
+ *
+ * On return any previous callback is no longer running.
+ *
+ * @slot: Registration slot
+ * @app_data: Private data passed back to cb
+ * @cb: Callback, or NULL to clear the slot
+ */
+static void syn_ptp_pps_cb_set(struct nss_dp_ptp_pps_cb_slot *slot,
+			       void *app_data, nss_dp_ptp_pps_cb_t cb)
+{
+	mutex_lock(&nss_dp_ptp_pps_cbs_g.lock);
+
+	/*
+	 * Unpublish and wait for in-flight IRQ handlers before rewriting
+	 * the slot, so no reader sees a half-updated cb/app_data. An empty
+	 * slot was already waited on when it was cleared, so skip the wait.
+	 */
+	if (rcu_access_pointer(slot->active)) {
+		RCU_INIT_POINTER(slot->active, NULL);
+		synchronize_rcu();
+	}
+
+	if (cb) {
+		slot->info.cb = cb;
+		slot->info.app_data = app_data;
+		rcu_assign_pointer(slot->active, &slot->info);
+	}
+
+	mutex_unlock(&nss_dp_ptp_pps_cbs_g.lock);
+}
+
+/*
+ * syn_ptp_pps_cb_call()
+ *	Invoke the callback registered in a PPS registration slot, if any.
+ *	The callback is invoked in the IRQ context.
+ *
+ * @slot: Registration slot
+ * @timestamp_ns: Pulse timestamp in UTC nanoseconds
+ */
+static void syn_ptp_pps_cb_call(struct nss_dp_ptp_pps_cb_slot *slot, u64 timestamp_ns)
+{
+	struct nss_dp_ptp_pps_cb_info *cb_info;
+
+	rcu_read_lock();
+	cb_info = rcu_dereference(slot->active);
+	if (cb_info)
+		cb_info->cb(cb_info->app_data, timestamp_ns);
+	rcu_read_unlock();
+}
+
+/*
+ * nss_dp_ptp_pps_in_register_cb()
+ *	Register the XGMAC PTP PPS_IN interrupt callback.
+ */
+void nss_dp_ptp_pps_in_register_cb(void *app_data, nss_dp_ptp_pps_cb_t cb)
+{
+	syn_ptp_pps_cb_set(&nss_dp_ptp_pps_cbs_g.pps_in, app_data, cb);
+}
+EXPORT_SYMBOL(nss_dp_ptp_pps_in_register_cb);
+
+/*
+ * nss_dp_ptp_pps_in_unregister_cb()
+ *	Unregister the XGMAC PTP PPS_IN interrupt callback.
+ *
+ * On return the callback is no longer running and will not be called
+ * again, so the caller may free its private data.
+ */
+void nss_dp_ptp_pps_in_unregister_cb(void)
+{
+	syn_ptp_pps_cb_set(&nss_dp_ptp_pps_cbs_g.pps_in, NULL, NULL);
+}
+EXPORT_SYMBOL(nss_dp_ptp_pps_in_unregister_cb);
+
+/*
+ * nss_dp_ptp_pps_out_register_cb()
+ *	Register the XGMAC PTP PPS_OUT interrupt callback.
+ */
+void nss_dp_ptp_pps_out_register_cb(void *app_data, nss_dp_ptp_pps_cb_t cb)
+{
+	syn_ptp_pps_cb_set(&nss_dp_ptp_pps_cbs_g.pps_out, app_data, cb);
+}
+EXPORT_SYMBOL(nss_dp_ptp_pps_out_register_cb);
+
+/*
+ * nss_dp_ptp_pps_out_unregister_cb()
+ *	Unregister the XGMAC PTP PPS_OUT interrupt callback.
+ *
+ * On return the callback is no longer running and will not be called
+ * again, so the caller may free its private data.
+ */
+void nss_dp_ptp_pps_out_unregister_cb(void)
+{
+	syn_ptp_pps_cb_set(&nss_dp_ptp_pps_cbs_g.pps_out, NULL, NULL);
+}
+EXPORT_SYMBOL(nss_dp_ptp_pps_out_unregister_cb);
 
 /* Global PTP debugfs directory */
 static struct dentry *g_ptp_debugfs_dir = NULL;
@@ -69,6 +202,12 @@ static DEFINE_MUTEX(ptp_debugfs_mutex);
  * to ts2phc).
  */
 #define SYN_PTP_PPS_BOUNDARY_THRESHOLD_NS	10000000U	/* 10 ms */
+
+/*
+ * SYN_PTP_PPS_HALF_PERIOD_NS - High (and low) time of the 1 Hz, 50% duty-cycle
+ * flexible PPS0 output.
+ */
+#define SYN_PTP_PPS_HALF_PERIOD_NS		(NSEC_PER_SEC / 2)
 
 static int syn_ptp_time_set(void __iomem *mac_base, u32 flag, u32 sec, u32 nsec)
 {
@@ -132,6 +271,192 @@ static void syn_ptp_pps_ctrl_set(void __iomem *mac_base, u32 ppsctrl)
 	pps_ctl &= ~SYN_MAC_PPS_CTL_PPSCTRL_MASK;
 	pps_ctl |= (ppsctrl & SYN_MAC_PPS_CTL_PPSCTRL_MASK);
 	hal_write_reg(mac_base, SYN_MAC_PPS_CTL, pps_ctl);
+}
+
+/*
+ * syn_ptp_pps_cmd_wait()
+ *	Wait for the previously issued PPSCMD0 command to be executed
+ *
+ * The MAC clears PPSCMD0 (bits 3:0 of MAC_PPS_Control) once the command
+ * has been accepted. A new command must not be issued before that.
+ *
+ * @mac_base: MMIO base address of the XGMAC instance
+ *
+ * Returns: 0 on success, -ETIMEDOUT if PPSCMD0 did not clear
+ */
+static int syn_ptp_pps_cmd_wait(void __iomem *mac_base)
+{
+	u32 value;
+
+	return readl_poll_timeout_atomic(mac_base + SYN_MAC_PPS_CTL, value,
+					 !(value & SYN_MAC_PPS_CTL_PPSCTRL_MASK),
+					 10, 100000);
+}
+
+/*
+ * syn_ptp_flex_pps_start()
+ *	Start a 1 Hz, 50% duty-cycle flexible PPS0 pulse train
+ *
+ * Follows the "Generating a Pulse Train on PPS" sequence of the 25GMAC
+ * databook (section 14.27):
+ *   0. Stop any pulse train already running (PPSCMD0=0101, "STOP Pulse
+ *      Train immediately").
+ *   1. Program TRGTMODSEL0=11 (Target Time used for PPS start/stop only,
+ *      no target time interrupt), together with PPSEN0 (flexible mode).
+ *   2. Wait for TRGTBUSY0 to clear, then program the start time in the
+ *      PPS0 Target Time registers.
+ *   3. Program the pulse interval in MAC_PPS0_Interval.
+ *   4. Program the pulse width in MAC_PPS0_Width.
+ *      Interval and width are in units of the sub-second increment
+ *      (SSINC) and the hardware adds one unit, hence the "- 1".
+ *   5. Program PPSCMD0=0010 (start pulse train at the Target Time). The
+ *      train is free-running until a stop command is given.
+ *
+ * SSINC is an integer number of nanoseconds (SNSINC is not supported). If
+ * SSINC does not divide 10^9 exactly (e.g. 3 ns), the interval is rounded
+ * down to 999,999,999 ns and the edge drifts by that remainder (~1 ns/s)
+ * against the PTP second. The train is re-armed on every settime/adjtime,
+ * which realigns it to the second boundary.
+ *
+ * Caller must hold ptp_priv->ts_ctl_mutex.
+ *
+ * @ptp_priv: Pointer to PTP private data structure
+ * @sec:      Start time seconds (rising edge of the first pulse)
+ * @nsec:     Start time nanoseconds
+ *
+ * Returns: 0 on success, negative error code on failure
+ */
+static int syn_ptp_flex_pps_start(struct syn_ptp_priv *ptp_priv, u32 sec, u32 nsec)
+{
+	void __iomem *mac_base = ptp_priv->shd->nghd.mac_base;
+	u32 period, width, pps_ctl, value;
+	int ret;
+
+	/*
+	 * Step 0: Stop a pulse train that may already be running.
+	 * Bits [3:0] are only a self-clearing PPSCMD0 in flexible mode
+	 * (PPSEN0=1); in fixed mode they hold PPSCTRL0 (e.g. 1 Hz) and never
+	 * clear, so only wait for completion after actually issuing a command.
+	 */
+	pps_ctl = hal_read_reg(mac_base, SYN_MAC_PPS_CTL);
+	if (pps_ctl & SYN_MAC_PPS_CTL_PPSEN0) {
+		ret = syn_ptp_pps_cmd_wait(mac_base);
+		if (ret) {
+			dev_err(ptp_priv->dev, "PPS0 previous command not executed: %d\n", ret);
+			return ret;
+		}
+
+		pps_ctl &= ~SYN_MAC_PPS_CTL_PPSCTRL_MASK;
+		pps_ctl |= SYN_MAC_PPS_CTL_PPSCMD0_STOP_IMMED;
+		hal_write_reg(mac_base, SYN_MAC_PPS_CTL, pps_ctl);
+
+		ret = syn_ptp_pps_cmd_wait(mac_base);
+		if (ret) {
+			dev_err(ptp_priv->dev, "PPS0 stop command not executed: %d\n", ret);
+			return ret;
+		}
+	}
+
+	/*
+	 * Step 1: Flexible mode, Target Time used for PPS start/stop only.
+	 * PPSCMD0 is left at 0 (no command); the start command is issued last.
+	 */
+	pps_ctl = hal_read_reg(mac_base, SYN_MAC_PPS_CTL);
+	pps_ctl &= ~(SYN_MAC_PPS_CTL_PPSCTRL_MASK | SYN_MAC_PPS_CTL_TRGTMODSEL0_MASK);
+	pps_ctl |= SYN_MAC_PPS_CTL_PPSEN0 |
+		   FIELD_PREP(SYN_MAC_PPS_CTL_TRGTMODSEL0_MASK,
+			      SYN_MAC_PPS_CTL_TRGTMODSEL0_PPS_ONLY);
+	hal_write_reg(mac_base, SYN_MAC_PPS_CTL, pps_ctl);
+
+	/* Step 2: Target Time registers must not be busy before reprogramming */
+	ret = readl_poll_timeout_atomic(mac_base + SYN_MAC_PPS0_TARGET_TIME_NSECS, value,
+					!(value & SYN_MAC_PPS0_TARGET_TIME_NSECS_TRGTBUSY0),
+					10, 100000);
+	if (ret) {
+		dev_err(ptp_priv->dev, "PPS0 target time busy: %d\n", ret);
+		return ret;
+	}
+
+	hal_write_reg(mac_base, SYN_MAC_PPS0_TARGET_TIME_SECS, sec);
+	hal_write_reg(mac_base, SYN_MAC_PPS0_TARGET_TIME_NSECS,
+		      nsec & SYN_MAC_PPS0_TARGET_TIME_NSECS_MASK);
+
+	/* Step 3 & 4: 1 s interval, 500 ms high width (in SSINC units) */
+	period = NSEC_PER_SEC / ptp_priv->ssinc;
+	width = SYN_PTP_PPS_HALF_PERIOD_NS / ptp_priv->ssinc;
+	hal_write_reg(mac_base, SYN_MAC_PPS0_INTERVAL, period - 1);
+	hal_write_reg(mac_base, SYN_MAC_PPS0_WIDTH, width - 1);
+
+	/* Step 5: Start the pulse train at the programmed Target Time */
+	pps_ctl = hal_read_reg(mac_base, SYN_MAC_PPS_CTL);
+	pps_ctl &= ~SYN_MAC_PPS_CTL_PPSCTRL_MASK;
+	pps_ctl |= SYN_MAC_PPS_CTL_PPSCMD0_START_TRAIN;
+	hal_write_reg(mac_base, SYN_MAC_PPS_CTL, pps_ctl);
+
+	dev_dbg(ptp_priv->dev,
+		"PPS0 pulse train start=%u.%09u interval=%u width=%u (ssinc=%u ns)\n",
+		sec, nsec, period - 1, width - 1, ptp_priv->ssinc);
+
+	return 0;
+}
+
+/*
+ * syn_ptp_flex_pps_stop()
+ *	Stop the flexible PPS0 pulse train and restore fixed PPS mode
+ *
+ * Caller must hold ptp_priv->ts_ctl_mutex.
+ *
+ * @ptp_priv: Pointer to PTP private data structure
+ */
+static void syn_ptp_flex_pps_stop(struct syn_ptp_priv *ptp_priv)
+{
+	void __iomem *mac_base = ptp_priv->shd->nghd.mac_base;
+	u32 pps_ctl;
+
+	pps_ctl = hal_read_reg(mac_base, SYN_MAC_PPS_CTL);
+	if (pps_ctl & SYN_MAC_PPS_CTL_PPSEN0) {
+		if (syn_ptp_pps_cmd_wait(mac_base))
+			dev_warn(ptp_priv->dev, "PPS0 previous command not executed\n");
+
+		pps_ctl = hal_read_reg(mac_base, SYN_MAC_PPS_CTL);
+		pps_ctl &= ~SYN_MAC_PPS_CTL_PPSCTRL_MASK;
+		pps_ctl |= SYN_MAC_PPS_CTL_PPSCMD0_STOP_IMMED;
+		hal_write_reg(mac_base, SYN_MAC_PPS_CTL, pps_ctl);
+
+		if (syn_ptp_pps_cmd_wait(mac_base))
+			dev_warn(ptp_priv->dev, "PPS0 stop command not executed\n");
+	}
+
+	/* Back to fixed mode, 1 Hz digital rollover (syn_ptp_hw_init() default) */
+	pps_ctl = hal_read_reg(mac_base, SYN_MAC_PPS_CTL);
+	pps_ctl &= ~(SYN_MAC_PPS_CTL_PPSEN0 | SYN_MAC_PPS_CTL_TRGTMODSEL0_MASK |
+		     SYN_MAC_PPS_CTL_PPSCTRL_MASK);
+	pps_ctl |= SYN_MAC_PPS_CTL_PPSCTRL0_1HZ;
+	hal_write_reg(mac_base, SYN_MAC_PPS_CTL, pps_ctl);
+}
+
+/*
+ * syn_ptp_flex_pps_rearm()
+ *	Re-align a running PPS0 pulse train to the second boundary
+ *
+ * A flexible pulse train runs from an absolute target time, so stepping
+ * the PHC (settime/adjtime) breaks its alignment. Restart it on the next
+ * whole second that is far enough away to be programmed safely.
+ *
+ * Caller must hold ptp_priv->ts_ctl_mutex.
+ *
+ * @ptp_priv: Pointer to PTP private data structure
+ */
+static void syn_ptp_flex_pps_rearm(struct syn_ptp_priv *ptp_priv)
+{
+	u32 sec;
+
+	if (!ptp_priv->perout_enabled)
+		return;
+
+	sec = hal_read_reg(ptp_priv->shd->nghd.mac_base, SYN_MAC_SYS_TIME_SECS);
+	if (syn_ptp_flex_pps_start(ptp_priv, sec + 2, 0))
+		dev_warn(ptp_priv->dev, "Failed to re-arm PPS0 pulse train\n");
 }
 
 static int syn_ptp_adjfine(void __iomem *mac_base, u32 addend)
@@ -257,6 +582,8 @@ static int qcom_nss_ptp_adjtime(struct ptp_clock_info *ptp, s64 delta)
 	 */
 	mutex_lock(&ptp_priv->ts_ctl_mutex);
 	ret = syn_ptp_time_set(mac_base, SYN_MAC_TS_CTL_TSUPDT, sec, nsec);
+	if (!ret)
+		syn_ptp_flex_pps_rearm(ptp_priv);
 	mutex_unlock(&ptp_priv->ts_ctl_mutex);
 
 	return ret;
@@ -318,6 +645,34 @@ static void syn_ptp_read_sys_time(struct syn_ptp_priv *ptp_priv,
 	spin_lock_irqsave(&ptp_priv->lock, flags);
 	__syn_ptp_read_sys_time_locked(mac_base, sec, nsec);
 	spin_unlock_irqrestore(&ptp_priv->lock, flags);
+}
+
+/*
+ * syn_ptp_tai_to_utc_sec()
+ *	Convert PHC seconds (TAI, as maintained by ptp4l/phc2sys) to UTC
+ *	(CLOCK_REALTIME) using the kernel's current TAI-UTC offset.
+ *
+ * The TAI-UTC offset is a whole number of seconds, so the nanosecond part
+ * of a timestamp is unaffected. The kernel offset is 0 until user space
+ * (phc2sys / adjtimex ADJ_TAI) sets it; in that case, or if the PHC is
+ * behind the offset (not yet synchronized), the value is returned unchanged.
+ *
+ * @sec: PHC seconds
+ *
+ * Returns: UTC seconds
+ */
+static u32 syn_ptp_tai_to_utc_sec(u32 sec)
+{
+	s64 tai_off = ktime_to_ns(ktime_sub(ktime_mono_to_any(0, TK_OFFS_TAI),
+					    ktime_mono_to_any(0, TK_OFFS_REAL)));
+	u32 off;
+
+	if (tai_off <= 0)
+		return sec;
+
+	off = (u32)div_s64(tai_off, NSEC_PER_SEC);
+
+	return (sec >= off) ? sec - off : sec;
 }
 
 /*
@@ -391,6 +746,8 @@ static int qcom_nss_ptp_settime(struct ptp_clock_info *ptp,
 	mutex_lock(&ptp_priv->ts_ctl_mutex);
 	ret = syn_ptp_time_set(mac_base, SYN_MAC_TS_CTL_TSINIT,
 			       (u32)ts->tv_sec, (u32)ts->tv_nsec);
+	if (!ret)
+		syn_ptp_flex_pps_rearm(ptp_priv);
 	mutex_unlock(&ptp_priv->ts_ctl_mutex);
 
 	return ret;
@@ -438,6 +795,30 @@ static void syn_ptp_spare2_pps_out_enable(struct syn_ptp_platform_mgr *mgr,
 		val &= ~bit;
 	writel(val, mgr->spare2);
 	mutex_unlock(&mgr->lock);
+}
+
+/*
+ * syn_ptp_perout_active_priv_update()
+ *	Track which instance currently owns the shared PPS_OUT pin, so the
+ *	PPS_OUT IRQ handler knows whose system time to read.
+ *
+ * @ptp_priv: Instance requesting/releasing ownership of PPS_OUT
+ * @on:       true -> this instance now owns PPS_OUT
+ *            false -> release ownership if this instance currently holds it
+ */
+static void syn_ptp_perout_active_priv_update(struct syn_ptp_priv *ptp_priv, bool on)
+{
+	struct syn_ptp_platform_mgr *mgr = ptp_priv->platform_mgr;
+	unsigned long list_flags;
+
+	spin_lock_irqsave(&mgr->pps_list_lock, list_flags);
+	if (on) {
+		if (!ptp_priv->pps_quiesced)
+			mgr->perout_active_priv = ptp_priv;
+	} else if (mgr->perout_active_priv == ptp_priv) {
+		mgr->perout_active_priv = NULL;
+	}
+	spin_unlock_irqrestore(&mgr->pps_list_lock, list_flags);
 }
 
 static int qcom_nss_ptp_enable(struct ptp_clock_info *ptp,
@@ -493,8 +874,14 @@ static int qcom_nss_ptp_enable(struct ptp_clock_info *ptp,
 			 * list_add() is safe to call even if the node is already
 			 * in the list only if we guard with list_empty(); use
 			 * list_del_init() + list_add() to be idempotent.
+			 *
+			 * Skip the add once syn_ptp_cleanup() has quiesced this
+			 * instance: an ioctl already in flight when cleanup
+			 * started must not re-add it, since its clock is about to
+			 * be freed by ptp_clock_unregister().
 			 */
-			if (list_empty(&ptp_priv->pps_list_node))
+			if (list_empty(&ptp_priv->pps_list_node) &&
+			    !ptp_priv->pps_quiesced)
 				list_add(&ptp_priv->pps_list_node,
 					 &mgr->pps_active_list);
 
@@ -528,11 +915,48 @@ static int qcom_nss_ptp_enable(struct ptp_clock_info *ptp,
 		return 0;
 	}
 
-	case PTP_CLK_REQ_PEROUT:
+	case PTP_CLK_REQ_PEROUT: {
+		struct syn_ptp_platform_mgr *mgr = ptp_priv->platform_mgr;
+		bool has_pps = (mgr->platform == PLATFORM_IPQ52XX ||
+				mgr->platform == PLATFORM_IPQ96XX);
+		u32 mac_id = ptp_priv->shd->nghd.mac_id;
+
 		/*
 		 * Called by ts2phc via PTP_PEROUT_REQUEST2 ioctl when /dev/ptp0
 		 * is used as the PPS source (ts2phc -s /dev/ptp0 -c eth2).
 		 */
+
+		/*
+		 * Validate up front, before mutating any shared state (TSENA,
+		 * perout_active_priv, SPARE2): a validation failure must leave
+		 * the platform's PPS_OUT state untouched.
+		 */
+
+		/*
+		 * PPS0 is driven as a flexible pulse train with a fixed 1 s
+		 * interval and 50% width (syn_ptp_flex_pps_start()), so this
+		 * driver can only actually drive a 1 Hz signal. Reject any
+		 * other period rather than silently ignoring it and outputting
+		 * 1 Hz anyway the PPS_OUT ISR's timestamp-jitter handling also
+		 * assumes every pulse lands on a whole-second boundary, which
+		 * only holds for a 1 Hz period.
+		 */
+		if (on && (rq->perout.period.sec != 1 || rq->perout.period.nsec != 0))
+			return -EOPNOTSUPP;
+
+		if (has_pps) {
+			/*
+			 * On IPQ52XX, MAC IDs >= 4 are mapped to a different PPE
+			 * port index. Subtract 3 to obtain the correct pps_out_sel
+			 * index (e.g., mac_id=4 → index 0, mac_id=5 → index 1).
+			 */
+			if (mgr->platform == PLATFORM_IPQ52XX && mac_id >= 4)
+				mac_id -= 3;
+
+			if (WARN_ON(mac_id == 0))
+				return -EINVAL;
+		}
+
 		spin_lock_irqsave(&ptp_priv->lock, flags);
 
 		/* Enable XGMAC timestamping engine (required for PPS output) */
@@ -542,29 +966,66 @@ static int qcom_nss_ptp_enable(struct ptp_clock_info *ptp,
 		spin_unlock_irqrestore(&ptp_priv->lock, flags);
 
 		/*
+		 * Program PPS0 before touching any shared state, so a failure
+		 * leaves the PPS_OUT state untouched and PPS0 back in fixed
+		 * 1 Hz mode. The mode follows pps_out_mode:
+		 *   flexible: 1 Hz, 50% duty-cycle pulse train with the rising
+		 *             edge on the second boundary. Use the requested
+		 *             start time if it is safely in the future,
+		 *             otherwise start on the second after next.
+		 *   fixed:    1 Hz digital rollover output (syn_ptp_hw_init()
+		 *             default), which always fires on the second
+		 *             rollover, so the start time is ignored.
+		 */
+		mutex_lock(&ptp_priv->ts_ctl_mutex);
+		if (on && !READ_ONCE(mgr->pps_out_flex)) {
+			/* Fixed mode: drop a flexible train left by a previous request */
+			if (ptp_priv->perout_enabled)
+				syn_ptp_flex_pps_stop(ptp_priv);
+			ptp_priv->perout_enabled = false;
+		} else if (on) {
+			u32 now_sec, start_sec, start_nsec;
+			int ret;
+
+			now_sec = hal_read_reg(mac_base, SYN_MAC_SYS_TIME_SECS);
+			if (rq->perout.start.sec > (s64)now_sec + 1 &&
+			    rq->perout.start.sec <= U32_MAX &&
+			    rq->perout.start.nsec < NSEC_PER_SEC) {
+				start_sec  = (u32)rq->perout.start.sec;
+				start_nsec = rq->perout.start.nsec;
+			} else {
+				start_sec  = now_sec + 2;
+				start_nsec = 0;
+			}
+
+			ret = syn_ptp_flex_pps_start(ptp_priv, start_sec, start_nsec);
+			if (ret) {
+				/* Start may fail after enabling flexible mode */
+				syn_ptp_flex_pps_stop(ptp_priv);
+				ptp_priv->perout_enabled = false;
+				mutex_unlock(&ptp_priv->ts_ctl_mutex);
+				return ret;
+			}
+			ptp_priv->perout_enabled = true;
+		} else {
+			if (ptp_priv->perout_enabled)
+				syn_ptp_flex_pps_stop(ptp_priv);
+			ptp_priv->perout_enabled = false;
+		}
+		mutex_unlock(&ptp_priv->ts_ctl_mutex);
+
+		syn_ptp_perout_active_priv_update(ptp_priv, !!on);
+
+		/*
 		 * Enable/disable PPS output via SPARE2 register:
 		 *   IPQ5210: set/clear PPS_EN (bit 1)
 		 *   IPQ9650: set/clear TSN_EN (bit 5)
 		 */
-		syn_ptp_spare2_pps_out_enable(ptp_priv->platform_mgr, !!on);
+		syn_ptp_spare2_pps_out_enable(mgr, !!on);
 
 		/* Configure PPE switch PPS output source */
-		if (ptp_priv->platform_mgr->platform == PLATFORM_IPQ52XX ||
-		    ptp_priv->platform_mgr->platform == PLATFORM_IPQ96XX) {
+		if (has_pps) {
 			fal_port_pps_ctrl_t pps_ctrl = {0};
-			u32 mac_id = ptp_priv->shd->nghd.mac_id;
-
-			/*
-			 * On IPQ52XX, MAC IDs >= 4 are mapped to a different PPE
-			 * port index. Subtract 3 to obtain the correct pps_out_sel
-			 * index (e.g., mac_id=4 → index 0, mac_id=5 → index 1).
-			 */
-			if (ptp_priv->platform_mgr->platform == PLATFORM_IPQ52XX &&
-			    mac_id >= 4)
-				mac_id -= 3;
-
-			if (WARN_ON(mac_id == 0))
-				return -EINVAL;
 
 			fal_port_pps_ctrl_get(0, &pps_ctrl);
 			if (on) {
@@ -578,6 +1039,7 @@ static int qcom_nss_ptp_enable(struct ptp_clock_info *ptp,
 			fal_port_pps_ctrl_set(0, &pps_ctrl);
 		}
 		return 0;
+	}
 
 	default:
 		return -EOPNOTSUPP;
@@ -629,6 +1091,10 @@ static int qcom_nss_ptp_verify(struct ptp_clock_info *ptp, unsigned int pin,
  * it falls back to a software timestamp by reading the XGMAC system time
  * at interrupt handler execution time (~1-10 µs latency jitter).
  *
+ * The timestamp of the first instance delivered is also converted from
+ * TAI to UTC and passed to the callback registered via
+ * nss_dp_ptp_pps_in_register_cb(), after pps_list_lock is released.
+ *
  * Hardware path (preferred):
  *   PPS edge → XGMAC latches time → FIFO → IRQ fires → read FIFO
  *
@@ -645,6 +1111,8 @@ static irqreturn_t qcom_nss_ptp_irq_handler_thread(int irq, void *priv)
 	struct syn_ptp_platform_mgr *mgr = (struct syn_ptp_platform_mgr *)priv;
 	struct syn_ptp_priv *ptp_priv;
 	unsigned long list_flags;
+	bool cb_ts_valid = false;
+	u32 cb_utc_sec = 0, cb_nsec = 0;
 
 	/*
 	 * Iterate all XGMAC instances that have PPS capture enabled and
@@ -754,6 +1222,20 @@ static irqreturn_t qcom_nss_ptp_irq_handler_thread(int irq, void *priv)
 		event.timestamp = (u64)sec * NSEC_PER_SEC + nsec;
 		ptp_clock_event(ptp_priv->clock, &event);
 
+		/*
+		 * Report the first delivered timestamp to the PPS_IN callback,
+		 * converted from the PHC timescale (TAI) to UTC. Done while
+		 * pps_list_lock is held so ptp_priv->dev is still valid for
+		 * the debug message.
+		 */
+		if (!cb_ts_valid) {
+			cb_utc_sec = syn_ptp_tai_to_utc_sec(sec);
+			cb_nsec = nsec;
+			cb_ts_valid = true;
+			dev_dbg(ptp_priv->dev, "PPS_IN reported as UTC %u.%09u\n",
+				cb_utc_sec, cb_nsec);
+		}
+
 		dev_dbg(ptp_priv->dev,
 			"PPS captured at %u.%09u (%s timestamp, hw=%u sw=%u missed=%u)\n",
 			sec, nsec,
@@ -763,6 +1245,84 @@ static irqreturn_t qcom_nss_ptp_irq_handler_thread(int irq, void *priv)
 			ptp_priv->aux_ts_missed);
 	}
 	spin_unlock_irqrestore(&mgr->pps_list_lock, list_flags);
+
+	if (cb_ts_valid)
+		syn_ptp_pps_cb_call(&nss_dp_ptp_pps_cbs_g.pps_in,
+				    (u64)cb_utc_sec * NSEC_PER_SEC + cb_nsec);
+
+	return IRQ_HANDLED;
+}
+
+/*
+ * qcom_nss_ptp_pps_out_irq_handler_thread()
+ *	Threaded interrupt handler for the shared PPS_OUT pulse
+ *
+ * The purpose is to notify another in-kernel driver, registered via
+ * nss_dp_ptp_pps_out_register_cb(), that the shared PPS_OUT pin just
+ * pulsed.
+ *
+ * The PHC is disciplined by ptp4l and runs on the TAI timescale, while the
+ * callback consumer works with system time (CLOCK_REALTIME, UTC). The PHC
+ * time is therefore converted to UTC using the kernel's TAI-UTC offset
+ * before being passed to the callback.
+ *
+ * @irq: IRQ number
+ * @priv: Pointer to platform manager (syn_ptp_platform_mgr)
+ *
+ * Returns: IRQ_HANDLED
+ */
+static irqreturn_t qcom_nss_ptp_pps_out_irq_handler_thread(int irq, void *priv)
+{
+	struct syn_ptp_platform_mgr *mgr = (struct syn_ptp_platform_mgr *)priv;
+	struct syn_ptp_priv *ptp_priv;
+	unsigned long list_flags;
+	u32 sec = 0, nsec = 0;
+	u32 utc_sec;
+
+	/*
+	 * Read the system time of whichever XGMAC instance currently owns
+	 * the shared PPS_OUT pin (set/cleared by qcom_nss_ptp_enable() on
+	 * PTP_CLK_REQ_PEROUT). If none is active, there is nothing
+	 * meaningful to report.
+	 */
+	spin_lock_irqsave(&mgr->pps_list_lock, list_flags);
+	mgr->pps_out_irq_count++;
+	ptp_priv = mgr->perout_active_priv;
+	if (ptp_priv) {
+		unsigned long flags;
+
+		spin_lock_irqsave(&ptp_priv->lock, flags);
+		__syn_ptp_read_sys_time_locked(ptp_priv->shd->nghd.mac_base, &sec, &nsec);
+		spin_unlock_irqrestore(&ptp_priv->lock, flags);
+
+		dev_dbg(ptp_priv->dev, "PPS_OUT captured at %u.%09u\n", sec, nsec);
+
+		/*
+		 * PPS_OUT always fires exactly at a whole-second boundary
+		 * (PPS0 is a flexible pulse train started on a whole second
+		 * by syn_ptp_flex_pps_start(), and qcom_nss_ptp_enable()
+		 * rejects any PTP_CLK_REQ_PEROUT period other than 1 second). The
+		 * system-time read above happens some time after the actual
+		 * edge (GPIO IRQ + threaded-IRQ scheduling latency), so nsec
+		 * here is latency, not precision it is still reported to
+		 * the callback as the actual (live) read, but is also counted
+		 * (under the same lock as pps_out_irq_count) when suspiciously
+		 * large, so scheduling latency is visible instead of silently
+		 * degrading the reported timestamp.
+		 */
+		if (nsec > SYN_PTP_PPS_BOUNDARY_THRESHOLD_NS)
+			mgr->pps_out_late_count++;
+	}
+	spin_unlock_irqrestore(&mgr->pps_list_lock, list_flags);
+
+	if (!ptp_priv)
+		return IRQ_HANDLED;
+
+	utc_sec = syn_ptp_tai_to_utc_sec(sec);
+	dev_dbg(ptp_priv->dev, "PPS_OUT reported as UTC %u.%09u\n", utc_sec, nsec);
+
+	syn_ptp_pps_cb_call(&nss_dp_ptp_pps_cbs_g.pps_out,
+			    (u64)utc_sec * NSEC_PER_SEC + nsec);
 
 	return IRQ_HANDLED;
 }
@@ -895,6 +1455,9 @@ static struct syn_ptp_platform_mgr *syn_ptp_platform_mgr_get(struct platform_dev
 	mgr->refcount = 1;
 	mgr->platform = PLATFORM_UNKNOWN;
 	mgr->pps_in_irq = -1;
+	mgr->pps_out_irq = -1;
+	mgr->perout_active_priv = NULL;
+	mgr->pps_out_flex = true;
 	mgr->tcsr_pps_in = NULL;
 	mgr->tcsr_pps_out = NULL;
 	mgr->pps_in_source = 0;
@@ -906,6 +1469,9 @@ static struct syn_ptp_platform_mgr *syn_ptp_platform_mgr_get(struct platform_dev
 
 	/* Get PPS_IN interrupt from DTS by name */
 	mgr->pps_in_irq = platform_get_irq_byname_optional(pdev, "pps_in");
+
+	/* Get PPS_OUT interrupt from DTS by name */
+	mgr->pps_out_irq = platform_get_irq_byname_optional(pdev, "pps_out");
 
 	/* Detect platform type */
 	mgr->platform = syn_ptp_platform_detect();
@@ -965,6 +1531,19 @@ static void syn_ptp_platform_mgr_put(void)
 			g_platform_mgr->pps_in_irq_registered = false;
 			pr_info("nss-ptp: Unregistered PPS_IN interrupt (IRQ=%d)\n",
 				g_platform_mgr->pps_in_irq);
+		}
+
+		/*
+		 * Same rationale as PPS_IN: the PPS_OUT IRQ is registered with
+		 * the platform manager as private data, so it must be freed
+		 * here rather than in syn_ptp_cleanup().
+		 */
+		if (g_platform_mgr->pps_out_irq_registered &&
+		    g_platform_mgr->pps_out_irq >= 0) {
+			free_irq(g_platform_mgr->pps_out_irq, g_platform_mgr);
+			g_platform_mgr->pps_out_irq_registered = false;
+			pr_info("nss-ptp: Unregistered PPS_OUT interrupt (IRQ=%d)\n",
+				g_platform_mgr->pps_out_irq);
 		}
 		g_platform_mgr = NULL;
 	}
@@ -1189,6 +1768,108 @@ static const struct file_operations pps_out_source_fops = {
 	.release = single_release,
 };
 
+/*
+ * pps_out_mode_show()
+ *	Show current PPS0 output mode used by PTP_CLK_REQ_PEROUT via debugfs
+ *
+ * @m: seq_file for output
+ * @v: Unused parameter
+ *
+ * Returns: 0 on success
+ */
+static int pps_out_mode_show(struct seq_file *m, void *v)
+{
+	struct syn_ptp_platform_mgr *mgr = g_platform_mgr;
+
+	if (!mgr) {
+		seq_printf(m, "Not available on this platform\n");
+		return 0;
+	}
+
+	seq_printf(m, "%s\n", READ_ONCE(mgr->pps_out_flex) ? "flexible" : "fixed");
+	return 0;
+}
+
+/*
+ * pps_out_mode_open()
+ *	Open callback for pps_out_mode debugfs file
+ */
+static int pps_out_mode_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, pps_out_mode_show, inode->i_private);
+}
+
+/*
+ * pps_out_mode_write()
+ *	Write callback for pps_out_mode debugfs file
+ *
+ * Valid values: "fixed", "flexible"
+ *
+ * The mode is applied on the next PTP_CLK_REQ_PEROUT enable, so it can
+ * only be changed while PEROUT is disabled on every instance; otherwise
+ * -EBUSY is returned.
+ */
+static ssize_t pps_out_mode_write(struct file *file, const char __user *user_buf,
+				  size_t count, loff_t *ppos)
+{
+	struct syn_ptp_platform_mgr *mgr = g_platform_mgr;
+	unsigned long flags;
+	char buf[32];
+	size_t len;
+	bool flex;
+
+	if (!mgr)
+		return -ENODEV;
+
+	len = min(count, sizeof(buf) - 1);
+	if (copy_from_user(buf, user_buf, len))
+		return -EFAULT;
+
+	buf[len] = '\0';
+
+	/* Remove trailing newline if present */
+	if (len > 0 && buf[len - 1] == '\n')
+		buf[len - 1] = '\0';
+
+	/* Parse input string */
+	if (strcmp(buf, "fixed") == 0)
+		flex = false;
+	else if (strcmp(buf, "flexible") == 0)
+		flex = true;
+	else {
+		pr_err("PPS_OUT mode: invalid value '%s'. Valid values: fixed, flexible\n",
+		       buf);
+		return -EINVAL;
+	}
+
+	/*
+	 * Refuse to switch while PPS_OUT is driven, so a running output
+	 * never mixes the two modes. qcom_nss_ptp_enable() publishes
+	 * perout_active_priv under the same lock.
+	 */
+	spin_lock_irqsave(&mgr->pps_list_lock, flags);
+	if (mgr->perout_active_priv) {
+		spin_unlock_irqrestore(&mgr->pps_list_lock, flags);
+		pr_err("PPS_OUT mode: disable PEROUT before changing the mode\n");
+		return -EBUSY;
+	}
+	WRITE_ONCE(mgr->pps_out_flex, flex);
+	spin_unlock_irqrestore(&mgr->pps_list_lock, flags);
+
+	pr_info("PPS_OUT mode set to %s\n", flex ? "flexible" : "fixed");
+
+	return count;
+}
+
+/* File operations for pps_out_mode debugfs file */
+static const struct file_operations pps_out_mode_fops = {
+	.open = pps_out_mode_open,
+	.read = seq_read,
+	.write = pps_out_mode_write,
+	.llseek = seq_lseek,
+	.release = single_release,
+};
+
 /**
  * calculate_ptp_parameters()
  *	Calculate PTP parameters based on actual PTP reference clock
@@ -1289,6 +1970,7 @@ static int syn_ptp_stats_show(struct seq_file *m, void *v)
 	void __iomem *mac_base;
 	unsigned long flags;
 	u32 ts_sec, ts_nsec;
+	u32 utc_sec;
 	struct tm tm;
 	ktime_t now;
 	int i;
@@ -1327,10 +2009,12 @@ static int syn_ptp_stats_show(struct seq_file *m, void *v)
 
 	/* XGMAC System Time */
 	syn_ptp_read_sys_time(ptp_priv, &ts_sec, &ts_nsec);
-	time64_to_tm((time64_t)ts_sec, 0, &tm);
+	utc_sec = syn_ptp_tai_to_utc_sec(ts_sec);
+	time64_to_tm((time64_t)utc_sec, 0, &tm);
 	seq_printf(m, "XGMAC System Time:\n");
-	seq_printf(m, "  Seconds:     %u\n", ts_sec);
+	seq_printf(m, "  Seconds:     %u (PHC/TAI)\n", ts_sec);
 	seq_printf(m, "  Nanoseconds: %u\n", ts_nsec);
+	seq_printf(m, "  TAI-UTC:     %u s\n", ts_sec - utc_sec);
 	seq_printf(m, "  Time:        %04ld-%02d-%02d %02d:%02d:%02d.%09u UTC\n",
 		   tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
 		   tm.tm_hour, tm.tm_min, tm.tm_sec, ts_nsec);
@@ -1380,6 +2064,20 @@ static int syn_ptp_stats_show(struct seq_file *m, void *v)
 		   SYN_PTP_PPS_BOUNDARY_THRESHOLD_NS,
 		   ptp_priv->aux_ts_glitch);
 	seq_printf(m, "\n");
+
+	/* PPS_OUT Statistics (shared platform resource) */
+	if (ptp_priv->platform_mgr->pps_out_irq >= 0) {
+		seq_printf(m, "PPS_OUT Statistics:\n");
+		seq_printf(m, "  Mode: %s\n",
+			   READ_ONCE(ptp_priv->platform_mgr->pps_out_flex) ?
+			   "flexible" : "fixed");
+		seq_printf(m, "  Interrupts handled: %u\n",
+			   ptp_priv->platform_mgr->pps_out_irq_count);
+		seq_printf(m, "  Late (>%u ns sched latency): %u\n",
+			   SYN_PTP_PPS_BOUNDARY_THRESHOLD_NS,
+			   ptp_priv->platform_mgr->pps_out_late_count);
+		seq_printf(m, "\n");
+	}
 
 	/* Timestamp Configuration */
 	seq_printf(m, "Timestamp Configuration:\n");
@@ -1479,7 +2177,13 @@ static int syn_ptp_debugfs_init(struct syn_ptp_priv *ptp_priv)
 	mutex_lock(&ptp_debugfs_mutex);
 	if (g_ptp_debugfs_refcount == 1) {
 		/* First instance - create PPS control files */
-		struct dentry *pps_in_dentry, *pps_out_dentry;
+		struct dentry *pps_in_dentry, *pps_out_dentry, *pps_out_mode_dentry;
+
+		pps_out_mode_dentry = debugfs_create_file("pps_out_mode", 0644, g_ptp_debugfs_dir,
+							  NULL, &pps_out_mode_fops);
+		if (!pps_out_mode_dentry) {
+			dev_warn(ptp_priv->dev, "Failed to create pps_out_mode debugfs file\n");
+		}
 
 		/* Create IPQ52XX-specific files */
 		if (ptp_priv->platform_mgr->platform == PLATFORM_IPQ52XX) {
@@ -1588,6 +2292,10 @@ static int syn_ptp_hw_init(struct syn_ptp_priv *ptp_priv)
 	 * PPSCTRL0 (bits 3:0) = 0x1: binary rollover 2 Hz, digital rollover 1 Hz.
 	 * This configures the ptp_pps_o[0] output signal on the MAC_PPS_Control
 	 * register (offset 0xD70).
+	 * This is the idle default, and also the PEROUT output when
+	 * pps_out_mode is "fixed". When pps_out_mode is "flexible" (default),
+	 * PEROUT switches PPS0 to a flexible 50% duty-cycle pulse train
+	 * aligned to the second boundary (syn_ptp_flex_pps_start()).
 	 */
 	syn_ptp_pps_ctrl_set(mac_base, SYN_MAC_PPS_CTL_PPSCTRL0_1HZ);
 
@@ -1763,6 +2471,33 @@ int syn_ptp_init(struct syn_hal_dev *shd, struct platform_device *pdev)
 	} else if (ptp_priv->platform_mgr->pps_in_irq >= 0) {
 		dev_dbg(dev, "PPS_IN IRQ %d already registered by another instance\n",
 			ptp_priv->platform_mgr->pps_in_irq);
+	}
+
+	/*
+	 * Register the PPS_OUT IRQ once for the entire platform; the handler
+	 * only notifies a driver registered via nss_dp_ptp_pps_out_register_cb().
+	 */
+	if (ptp_priv->platform_mgr->pps_out_irq >= 0 &&
+	    !ptp_priv->platform_mgr->pps_out_irq_registered) {
+		ret = request_threaded_irq(ptp_priv->platform_mgr->pps_out_irq,
+					   NULL,
+					   qcom_nss_ptp_pps_out_irq_handler_thread,
+					   IRQF_TRIGGER_RISING | IRQF_ONESHOT,
+					   "nss-pps-out",
+					   ptp_priv->platform_mgr);
+		if (ret) {
+			dev_err(dev, "Failed to register PPS_OUT IRQ %d: %d\n",
+				ptp_priv->platform_mgr->pps_out_irq, ret);
+			/* Non-fatal: PHC still works, only PPS_OUT notification is unavailable */
+		} else {
+			ptp_priv->platform_mgr->pps_out_irq_registered = true;
+			dev_info(dev, "Registered PPS_OUT interrupt (IRQ=%d)\n",
+				 ptp_priv->platform_mgr->pps_out_irq);
+		}
+		ret = 0;  /* Reset ret: IRQ failure is non-fatal */
+	} else if (ptp_priv->platform_mgr->pps_out_irq >= 0) {
+		dev_dbg(dev, "PPS_OUT IRQ %d already registered by another instance\n",
+			ptp_priv->platform_mgr->pps_out_irq);
 	}
 	mutex_unlock(&platform_mgr_mutex);
 
@@ -2228,6 +2963,28 @@ int syn_ptp_get_tx_hwtstamp_by_id(struct syn_hal_dev *shd,
 EXPORT_SYMBOL(syn_ptp_get_tx_hwtstamp_by_id);
 
 /*
+ * syn_ptp_pps_quiesce()
+ *	Permanently remove ptp_priv from shared PPS_IN/PPS_OUT delivery
+ *
+ * The PPS_IN/PPS_OUT IRQ handlers only reach an instance through
+ * pps_active_list / perout_active_priv, both under pps_list_lock. Setting
+ * pps_quiesced under the same lock makes the enable paths refuse to re-add
+ * this instance, so an ioctl still in flight cannot undo this.
+ */
+static void syn_ptp_pps_quiesce(struct syn_ptp_priv *ptp_priv)
+{
+	struct syn_ptp_platform_mgr *mgr = ptp_priv->platform_mgr;
+	unsigned long flags;
+
+	spin_lock_irqsave(&mgr->pps_list_lock, flags);
+	ptp_priv->pps_quiesced = true;
+	list_del_init(&ptp_priv->pps_list_node);
+	if (mgr->perout_active_priv == ptp_priv)
+		mgr->perout_active_priv = NULL;
+	spin_unlock_irqrestore(&mgr->pps_list_lock, flags);
+}
+
+/*
  * syn_ptp_cleanup()
  *	Cleanup PTP Hardware Clock support
  *
@@ -2254,23 +3011,30 @@ void syn_ptp_cleanup(struct syn_hal_dev *shd)
 	syn_ptp_debugfs_exit(ptp_priv);
 
 	/*
-	 * Remove this instance from the platform-level PPS active list.
-	 * list_del_init() is safe even if the node is not currently in any
-	 * list (e.g., PPS was never enabled for this instance).
-	 * The PPS_IN IRQ itself is freed in syn_ptp_platform_mgr_put() when
-	 * the last XGMAC instance releases its reference — not here.
+	 * Quiesce before unregistering the PHC: ptp_clock_unregister() may
+	 * kfree() ptp_priv->clock synchronously, so no PPS_IN/PPS_OUT event
+	 * may still reach this instance by then.
 	 */
-	spin_lock_irq(&ptp_priv->platform_mgr->pps_list_lock);
-	list_del_init(&ptp_priv->pps_list_node);
-	spin_unlock_irq(&ptp_priv->platform_mgr->pps_list_lock);
+	syn_ptp_pps_quiesce(ptp_priv);
 
-	/* Unregister PHC device */
+	/* Stop the flexible PPS0 pulse train if PEROUT left it running */
+	mutex_lock(&ptp_priv->ts_ctl_mutex);
+	if (ptp_priv->perout_enabled) {
+		syn_ptp_flex_pps_stop(ptp_priv);
+		ptp_priv->perout_enabled = false;
+	}
+	mutex_unlock(&ptp_priv->ts_ctl_mutex);
+
 	if (ptp_priv->clock) {
 		ptp_clock_unregister(ptp_priv->clock);
 		dev_info(ptp_priv->dev, "PHC device unregistered\n");
 	}
 
-	/* Release reference to platform manager (handles platform cleanup on last instance) */
+	/*
+	 * The PPS_IN/PPS_OUT IRQs themselves are freed in
+	 * syn_ptp_platform_mgr_put() when the last XGMAC instance releases
+	 * its reference, not here.
+	 */
 	syn_ptp_platform_mgr_put();
 
 	/* Clear pointer in HAL device structure */
