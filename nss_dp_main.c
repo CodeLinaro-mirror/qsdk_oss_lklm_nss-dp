@@ -891,14 +891,7 @@ static int32_t nss_dp_of_get_pdata(struct device_node *np,
 	if (of_get_phy_mode(np, &dp_priv->phy_mii_type))
 		dp_priv->phylink_en = true;
 
-#if (!defined(NSS_DP_IPQ96XX) && !defined(NSS_DP_IPQ52XX))
 	dp_priv->link_poll = of_property_read_bool(np, "qcom,link-poll");
-#else
-	/*
-	 * TO-DO: Remove this WAR
-	 */
-	dp_priv->link_poll = 0;
-#endif
 
 	if (of_property_read_u32(np, "qcom,phy-mdio-addr",
 		&dp_priv->phy_mdio_addr) && dp_priv->link_poll) {
@@ -996,7 +989,6 @@ static int32_t nss_dp_of_get_pdata(struct device_node *np,
 	return 0;
 }
 
-#if (!defined(NSS_DP_IPQ96XX) && !defined(NSS_DP_IPQ52XX))
 /*
  * nss_dp_mdio_attach()
  */
@@ -1060,8 +1052,6 @@ static struct mii_bus *nss_dp_mdio_attach(struct platform_device *pdev)
 #endif
 }
 
-#endif
-
 #ifdef CONFIG_NET_SWITCHDEV
 /*
  * nss_dp_is_phy_dev()
@@ -1120,9 +1110,7 @@ static int32_t nss_dp_probe(struct platform_device *pdev)
 	struct device_node *np = pdev->dev.of_node;
 	struct nss_gmac_hal_platform_data gmac_hal_pdata;
 	int32_t ret = 0;
-#if (!defined(NSS_DP_IPQ96XX) && !defined(NSS_DP_IPQ52XX))
 	uint8_t phy_id[MII_BUS_ID_SIZE + 3];
-#endif
 #if defined(NSS_DP_PPE_SUPPORT)
 	uint32_t vsi_id;
 	fal_port_t port_id;
@@ -1221,7 +1209,6 @@ static int32_t nss_dp_probe(struct platform_device *pdev)
 	}
 #endif
 
-#if (!defined(NSS_DP_IPQ96XX) && !defined(NSS_DP_IPQ52XX))
 	if (!dp_priv->phylink_en && dp_priv->link_poll) {
 		dp_priv->miibus = nss_dp_mdio_attach(pdev);
 		if (!dp_priv->miibus) {
@@ -1238,7 +1225,6 @@ static int32_t nss_dp_probe(struct platform_device *pdev)
 			goto phy_setup_fail;
 		}
 	}
-#endif
 
 #if defined(NSS_DP_PPE_SUPPORT)
 	/* Get port's default VSI */
@@ -1303,9 +1289,7 @@ vsi_set_fail:
 	}
 #endif
 
-#if (!defined(NSS_DP_IPQ96XX) && !defined(NSS_DP_IPQ52XX))
 phy_setup_fail:
-#endif
 	unregister_netdev(netdev);
 netdev_register_fail:
 	dp_priv->data_plane_ops->deinit(dp_priv->dpc);
