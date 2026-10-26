@@ -23,6 +23,7 @@
 #include "edma_cfg_rx.h"
 #include "edma_cfg_tx.h"
 #include <ppe_drv.h>
+#include <fal/fal_qm.h>
 
 static char edma_ppeds_txcmpl_irq_name[EDMA_PPEDS_MAX_NODES][EDMA_IRQ_NAME_SIZE];
 static char edma_ppeds_rxdesc_irq_name[EDMA_PPEDS_MAX_NODES][EDMA_IRQ_NAME_SIZE];
@@ -1296,6 +1297,9 @@ int edma_ppeds_inst_start(nss_dp_ppeds_handle_t *ppeds_handle, uint8_t intr_enab
 	struct edma_ppeds_wifi7_cfg *ppeds_node_cfg = &ppeds_node->wifi7_cfg;
 	struct nss_dp_ppeds_wifi7_handle *wifi7_hdl = &ppeds_handle->wifi7_hdl;
 	struct edma_ppeds_node_cfg *node_cfg = &(drv->ppeds_node_cfg[ppeds_node->db_idx]);
+	uint32_t j, queue_id, num_queues;
+	uint32_t previous_state;
+	a_bool_t enq_en;
 
 	write_lock_bh(&drv->lock);
 	if ((node_cfg->node_state != EDMA_PPEDS_NODE_STATE_REG_DONE) &&
@@ -1305,8 +1309,47 @@ int edma_ppeds_inst_start(nss_dp_ppeds_handle_t *ppeds_handle, uint8_t intr_enab
 		write_unlock_bh(&drv->lock);
 		return -1;
 	}
+	previous_state = node_cfg->node_state;
 	node_cfg->node_state = EDMA_PPEDS_NODE_STATE_START_IN_PROG;
 	write_unlock_bh(&drv->lock);
+
+	/*
+	 * Re-enable enqueue for every PPE queue owned by this PPE-DS node
+	 * before enabling any rings. A previous FW-recovery flow
+	 * (edma_ppeds_fw_recovery_notifier) may have disabled a queue and
+	 * bailed out on an error before re-enabling it, leaving the queue
+	 * disabled.
+	 *
+	 * Doing this before any ring/NAPI/interrupt is enabled lets the
+	 * error path simply restore node_state and return without any ring
+	 * cleanup.
+	 */
+	queue_id = ppeds_node_cfg->ppe_qid;
+	num_queues = ppeds_node_cfg->ppe_num_queues;
+	for (j = queue_id; j < (queue_id + num_queues); j++) {
+		enq_en = A_TRUE;
+		if (fal_qm_enqueue_ctrl_get(EDMA_SWITCH_DEV_ID, j, &enq_en) != SW_OK) {
+			edma_err("%px: Failed to get enqueue state for DS queue:%u during PPE-DS start\n",
+					ppeds_node, j);
+			write_lock_bh(&drv->lock);
+			node_cfg->node_state = previous_state;
+			write_unlock_bh(&drv->lock);
+			return -1;
+		}
+
+		if (enq_en == A_FALSE) {
+			if (fal_qm_enqueue_ctrl_set(EDMA_SWITCH_DEV_ID, j, A_TRUE) != SW_OK) {
+				edma_err("%px: Failed to re-enable enqueue for DS queue:%u during PPE-DS start\n",
+						ppeds_node, j);
+				write_lock_bh(&drv->lock);
+				node_cfg->node_state = previous_state;
+				write_unlock_bh(&drv->lock);
+				return -1;
+			}
+
+			edma_debug("edma_ppeds_inst_start: re-enabled enqueue for DS queue:%u\n", j);
+		}
+	}
 
 	/*
 	 * Configure RxFill Low threshold value and
@@ -1705,6 +1748,54 @@ void edma_ppeds_service_status_update(nss_dp_ppeds_handle_t *ppeds_handle, bool 
 }
 
 /*
+ * edma_ppeds_fw_recovery_notifier()
+ *	PPE-DS EDMA FW recovery notifier API
+ *
+ *	Iterate over the PPE queues associated with the PPE-DS node and
+ *	perform the FW recovery recipe for each queue:
+ *		1. Disable the queue (stop enqueue).
+ *		2. Flush the queue.
+ *
+ *	Returns false on the first failure encountered.
+ */
+bool edma_ppeds_fw_recovery_notifier(nss_dp_ppeds_handle_t *ppeds_handle)
+{
+	struct edma_ppeds *ppeds_node = container_of(ppeds_handle, struct edma_ppeds, ppeds_handle);
+	struct edma_ppeds_wifi7_cfg *ppeds_node_cfg = &ppeds_node->wifi7_cfg;
+	uint32_t queue_id = ppeds_node_cfg->ppe_qid;
+	uint32_t num_queues = ppeds_node_cfg->ppe_num_queues;
+	a_bool_t en = A_FALSE;
+	uint32_t j;
+
+	edma_debug("%px: PPE-DS FW recovery notifier invoked for node %d,"
+			" queue_id: %u, num_queues: %u\n",
+			ppeds_node, ppeds_node->db_idx, queue_id, num_queues);
+
+	for (j = queue_id; j < (queue_id + num_queues); j++) {
+		/*
+		 * 1. Disable the queue (stop enqueue).
+		 */
+		en = A_FALSE;
+		if (fal_qm_enqueue_ctrl_set(EDMA_SWITCH_DEV_ID, j, en) != SW_OK) {
+			edma_err("Error disabling enqueue for DS queue:%u during FW recovery\n", j);
+			return false;
+		}
+
+		/*
+		 * 2. Flush the queue (port_id = 0 for PPE-DS).
+		 */
+		if (fal_queue_flush(EDMA_SWITCH_DEV_ID, 0, j) != SW_OK) {
+			edma_err("Error flushing DS queue:%u during FW recovery\n", j);
+			return false;
+		}
+
+		edma_debug("DS Queue %u FW recovery recipe completed successfully !!!\n", j);
+	}
+
+	return true;
+}
+
+/*
  * edma_ppeds_ops
  *	PPE-DS operations
  */
@@ -1724,4 +1815,5 @@ struct nss_dp_ppeds_ops edma_ppeds_ops = {
 	.set_rxfill_prod_idx	=	edma_ppeds_set_rxfill_prod_idx,
 	.enable_rx_reap_intr	=	edma_ppeds_enable_rx_reap_intr,
 	.service_status_update	=	edma_ppeds_service_status_update,
+	.fw_recovery_notifier	=	edma_ppeds_fw_recovery_notifier,
 };

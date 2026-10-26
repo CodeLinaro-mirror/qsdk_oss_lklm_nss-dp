@@ -267,6 +267,8 @@ struct nss_dp_ppeds_ops {
 	void (*get_rxfill_ring_info)(nss_dp_ppeds_handle_t *ppeds_handle,
 				struct nss_dp_ppeds_rxfill_ring_info *info);
 				/**< PPE-DS get RxFill ring filled-count info */
+	bool (*fw_recovery_notifier)(nss_dp_ppeds_handle_t *ppeds_handle);
+				/**< PPE-DS FW recovery notifier operation */
 };
 
 /**
