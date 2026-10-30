@@ -2230,6 +2230,24 @@ static nss_dp_ppeds_handle_t *edma_ppeds_inst_alloc(const struct nss_dp_ppeds_cb
 }
 
 /*
+ * edma_ppeds_fw_recovery_notifier()
+ *	PPE-DS EDMA FW recovery notifier API for Wi-Fi8.
+ *
+ *	NOTE: admission control on mapped PPE queues is already enabled;
+ *	revisit when admission control needs to be disabled to implement the
+ *	disable queue -> flush queue -> enable queue sequence here as well.
+ */
+static bool edma_ppeds_fw_recovery_notifier(nss_dp_ppeds_handle_t *ppeds_handle)
+{
+	/*
+	 * admission control on mapped PPE queues is already enabled; revisit
+	 * when admission control needs to be disabled to implement the
+	 * disable queue -> flush queue -> enable queue sequence here as well.
+	 */
+	return true;
+}
+
+/*
  * edma_ppeds_ops
  *	PPE-DS operations
  */
@@ -2250,4 +2268,5 @@ struct nss_dp_ppeds_ops edma_ppeds_ops_wifi8 = {
 	.enable_rx_reap_intr	=	edma_ppeds_enable_rx_reap_intr,
 	.service_status_update	=	edma_ppeds_service_status_update,
 	.get_rxfill_ring_info	=	edma_ppeds_get_rxfill_ring_info,
+	.fw_recovery_notifier	=	edma_ppeds_fw_recovery_notifier,
 };
