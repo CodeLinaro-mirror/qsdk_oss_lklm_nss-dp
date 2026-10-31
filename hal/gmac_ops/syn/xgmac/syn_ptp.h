@@ -21,6 +21,7 @@ struct dentry;
 struct platform_device;
 struct ethtool_ts_info;
 struct ifreq;
+struct syn_ptp_priv;
 
 /*
  * Platform type enumeration for PTP support
@@ -45,6 +46,30 @@ struct syn_ptp_platform_mgr {
 	/* Shared interrupt resources */
 	int pps_in_irq;
 	bool pps_in_irq_registered;	/* True if PPS_IN IRQ has been registered */
+	int pps_out_irq;
+	bool pps_out_irq_registered;	/* True if PPS_OUT IRQ has been registered */
+	u32 pps_out_irq_count;		/* Number of PPS_OUT interrupts handled */
+	u32 pps_out_late_count;		/* PPS_OUT interrupts read far from the second boundary */
+
+	/*
+	 * Instance currently driving the shared PPS_OUT pin (the one that
+	 * enabled PTP_CLK_REQ_PEROUT). Used by the PPS_OUT IRQ handler to
+	 * read a live system-time snapshot for the registered callback.
+	 * Protected by pps_list_lock. Cleared both when PEROUT is disabled
+	 * (qcom_nss_ptp_enable()) and when the owning instance is torn down
+	 * (syn_ptp_cleanup()), so the shared IRQ handler never dereferences
+	 * a freed instance.
+	 */
+	struct syn_ptp_priv *perout_active_priv;
+
+	/*
+	 * PPS0 output mode used by PTP_CLK_REQ_PEROUT, selected via the
+	 * pps_out_mode debugfs file: true -> flexible 50% duty-cycle pulse
+	 * train (default), false -> fixed 1 Hz digital rollover mode.
+	 * Only changed while no instance owns PPS_OUT (perout_active_priv
+	 * is NULL), so the mode cannot change under a running output.
+	 */
+	bool pps_out_flex;
 
 	/*
 	 * List of XGMAC instances that currently have PPS capture enabled.
@@ -106,11 +131,13 @@ struct syn_ptp_priv {
 	 * Initialized with INIT_LIST_HEAD so list_del_init() is always safe.
 	 */
 	struct list_head pps_list_node;
+	bool pps_quiesced;		/* Set by cleanup under pps_list_lock; blocks re-adding to shared PPS state */
 
 	/* Per-XGMAC state */
 	spinlock_t lock;		/* Spinlock to protect fast IRQ-context paths (gettimex, IRQ handler, pps_enabled) */
 	struct mutex ts_ctl_mutex;	/* Mutex to serialize SYN_MAC_TS_CTL register operations (adjfine/adjtime/settime) */
 	bool pps_enabled;		/* PPS capture enabled flag */
+	bool perout_enabled;		/* Flexible PPS pulse train running, never in fixed mode (ts_ctl_mutex) */
 	struct hwtstamp_config tstamp_config;	/* Current hardware timestamp configuration */
 	u32 ptp_clock_rate;		/* PTP clock frequency in Hz (same as MAC clock) */
 	u32 ssinc;			/* Sub-second increment in nanoseconds (may be rounded up) */
