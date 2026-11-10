@@ -20,6 +20,8 @@
 #include <linux/of.h>
 #include <linux/interrupt.h>
 #include <linux/clk.h>
+#include <linux/delay.h>
+#include <linux/percpu.h>
 #include <linux/debugfs.h>
 #include <linux/seq_file.h>
 #include <linux/time.h>
@@ -190,6 +192,9 @@ static DEFINE_MUTEX(ptp_debugfs_mutex);
 #define IPQ96XX_SPARE2_TSN_EN		BIT(5)	/* TSN_EN: enable PPS output for IPQ9650 */
 
 #define SYN_MAC_PTP_TXTS_FIFO_NUM	8
+#define SYN_MAC_PTP_TXTS_POLL_US	20	/* Max TX ts busy-wait (us) per CPU per window */
+#define SYN_MAC_PTP_TXTS_WAIT_WINDOW_US	1000	/* Idle time (us) before a new wait budget */
+#define SYN_MAC_AUX_TS_FIFO_MAX		16	/* Max AUX snapshot FIFO depth (4, 8 or 16) */
 
 /*
  * SYN_PTP_PPS_BOUNDARY_THRESHOLD_NS - Distance from a second boundary above
@@ -798,6 +803,42 @@ static void syn_ptp_spare2_pps_out_enable(struct syn_ptp_platform_mgr *mgr,
 }
 
 /*
+ * syn_ptp_ppe_pps_in_sel_set()
+ *	Select the PPE PPS_IN source via PPE pps_ctrl.pps_in_sel
+ *
+ * pps_in_sel = 0 selects the input PPS (external/PON/internal PHY), and
+ * pps_in_sel = 1 selects the PPE port output PPS, so that one XGMAC RTC
+ * can be synchronized by ts2phc from the PPS output of another XGMAC.
+ *
+ * Acquires mgr->lock internally to serialise the pps_ctrl read-modify-write
+ * against the pps_out_sel update on the PEROUT path, so neither field
+ * clobbers the other. Must not be called while holding a spinlock.
+ *
+ * @mgr: Pointer to platform manager
+ * @sel: pps_in_sel value to program (0 or 1)
+ *
+ * Returns: 0 on success, -EIO if the PPE pps_ctrl access fails
+ */
+static int syn_ptp_ppe_pps_in_sel_set(struct syn_ptp_platform_mgr *mgr, u32 sel)
+{
+	fal_port_pps_ctrl_t pps_ctrl = {0};
+	int ret = 0;
+
+	mutex_lock(&mgr->lock);
+	if (fal_port_pps_ctrl_get(0, &pps_ctrl) != SW_OK) {
+		ret = -EIO;
+		goto unlock;
+	}
+
+	pps_ctrl.pps_in_sel = sel;
+	if (fal_port_pps_ctrl_set(0, &pps_ctrl) != SW_OK)
+		ret = -EIO;
+unlock:
+	mutex_unlock(&mgr->lock);
+	return ret;
+}
+
+/*
  * syn_ptp_perout_active_priv_update()
  *	Track which instance currently owns the shared PPS_OUT pin, so the
  *	PPS_OUT IRQ handler knows whose system time to read.
@@ -836,6 +877,7 @@ static int qcom_nss_ptp_enable(struct ptp_clock_info *ptp,
 
 		spin_lock_irqsave(&ptp_priv->lock, flags);
 		ptp_priv->pps_enabled = (on != 0);
+		ptp_priv->aux_ts_stm_pending = false;
 		spin_unlock_irqrestore(&ptp_priv->lock, flags);
 
 		if (on) {
@@ -1027,6 +1069,12 @@ static int qcom_nss_ptp_enable(struct ptp_clock_info *ptp,
 		if (has_pps) {
 			fal_port_pps_ctrl_t pps_ctrl = {0};
 
+			/*
+			 * mgr->lock serialises this pps_ctrl read-modify-write
+			 * against the pps_in_sel update from the pps_in_source
+			 * debugfs file (syn_ptp_ppe_pps_in_sel_set()).
+			 */
+			mutex_lock(&mgr->lock);
 			fal_port_pps_ctrl_get(0, &pps_ctrl);
 			if (on) {
 				/* Select this MAC as the PPS output source */
@@ -1037,6 +1085,7 @@ static int qcom_nss_ptp_enable(struct ptp_clock_info *ptp,
 					pps_ctrl.pps_out_sel = 0;
 			}
 			fal_port_pps_ctrl_set(0, &pps_ctrl);
+			mutex_unlock(&mgr->lock);
 		}
 		return 0;
 	}
@@ -1130,8 +1179,13 @@ static irqreturn_t qcom_nss_ptp_irq_handler_thread(int irq, void *priv)
 	list_for_each_entry(ptp_priv, &mgr->pps_active_list, pps_list_node) {
 		void __iomem *mac_base = ptp_priv->shd->nghd.mac_base;
 		struct ptp_clock_event event;
+		struct {
+			u32 sec;
+			u32 nsec;
+		} ts[SYN_MAC_AUX_TS_FIFO_MAX];
 		unsigned long flags;
-		u32 status, nsec, sec, num_snapshots, dist;
+		u32 status, nsec, sec, num_snapshots, dist, i;
+		u32 num_ts = 0;
 		bool use_hw_ts = false;
 
 		spin_lock_irqsave(&ptp_priv->lock, flags);
@@ -1143,14 +1197,21 @@ static irqreturn_t qcom_nss_ptp_irq_handler_thread(int irq, void *priv)
 
 		/*
 		 * Read MAC_Timestamp_Status to check auxiliary snapshot availability.
-		 * AUXTSTRIG (bit 2): set when at least one snapshot is in the FIFO.
 		 * ATSNS (bits 29:25): number of snapshots currently in the FIFO.
 		 * ATSSTM (bit 24): set if a snapshot was missed due to FIFO overflow.
+		 *
+		 * AUXTSTRIG and ATSSTM are clear-on-read, and the TX timestamp
+		 * path (syn_ptp_drain_tx_fifo()) reads the same register, so
+		 * AUXTSTRIG cannot be relied on here. ATSNS is a live FIFO
+		 * level and is used instead; an ATSSTM consumed by the TX path
+		 * is latched in aux_ts_stm_pending.
 		 */
 		status = hal_read_reg(mac_base, SYN_MAC_TS_STATUS);
 
 		/* Warn on FIFO overflow (missed snapshot) */
-		if (status & SYN_MAC_TS_STATUS_ATSSTM) {
+		if ((status & SYN_MAC_TS_STATUS_ATSSTM) ||
+		    ptp_priv->aux_ts_stm_pending) {
+			ptp_priv->aux_ts_stm_pending = false;
 			ptp_priv->aux_ts_missed++;
 			dev_warn_ratelimited(ptp_priv->dev,
 					     "Auxiliary timestamp FIFO overflow (total missed=%u)\n",
@@ -1159,45 +1220,59 @@ static irqreturn_t qcom_nss_ptp_irq_handler_thread(int irq, void *priv)
 
 		num_snapshots = (status & SYN_MAC_TS_STATUS_ATSNS_MASK)
 				>> SYN_MAC_TS_STATUS_ATSNS_SHIFT;
+		num_snapshots = min_t(u32, num_snapshots, SYN_MAC_AUX_TS_FIFO_MAX);
 
-		if ((status & SYN_MAC_TS_STATUS_AUXTSTRIG) && num_snapshots > 0) {
+		if (num_snapshots > 0) {
 			/*
-			 * Hardware auxiliary timestamp available.
+			 * Hardware auxiliary timestamps available.
 			 *
-			 * Read one entry from the AUX FIFO. Reading
-			 * SYN_MAC_AUX_TS_NSECS pops the entry from the FIFO.
-			 * Read order: NSECS first (pops the FIFO entry), then SECS.
+			 * Drain the whole AUX FIFO and deliver every entry, so
+			 * no entry stays queued and builds up a backlog that
+			 * ends in FIFO overflow. ATSNS is 5 bits wide but the
+			 * FIFO is at most 16 entries deep, so the count is
+			 * clamped to SYN_MAC_AUX_TS_FIFO_MAX.
+			 *
+			 * The top FIFO entry is removed when
+			 * SYN_MAC_AUX_TS_SECS is read (Databook 4.10a 11.1.417),
+			 * so NSECS is read first.
 			 */
-			nsec = hal_read_reg(mac_base, SYN_MAC_AUX_TS_NSECS);
-			nsec &= SYN_MAC_AUX_TS_NSECS_MASK;
-			sec  = hal_read_reg(mac_base, SYN_MAC_AUX_TS_SECS);
 			use_hw_ts = true;
-			ptp_priv->aux_ts_hw_count++;
+			for (i = 0; i < num_snapshots; i++) {
+				nsec = hal_read_reg(mac_base, SYN_MAC_AUX_TS_NSECS);
+				nsec &= SYN_MAC_AUX_TS_NSECS_MASK;
+				sec  = hal_read_reg(mac_base, SYN_MAC_AUX_TS_SECS);
 
-			/*
-			 * Glitch detection (post-sync only):
-			 *
-			 * At startup the XGMAC clock is not yet aligned to wall
-			 * time, so captures far from a second boundary are normal
-			 * and must not be counted as glitches.
-			 *
-			 * Once aux_ts_was_synced is true (a prior capture was
-			 * within SYN_PTP_PPS_BOUNDARY_THRESHOLD_NS of a second
-			 * boundary), any capture far from the boundary is logged
-			 * as a possible spurious GPIO glitch, counted, and skipped
-			 * (not delivered to ts2phc).
-			 */
-			dist = (nsec > 500000000U) ? (1000000000U - nsec) : nsec;
+				/*
+				 * Glitch detection (post-sync only):
+				 *
+				 * At startup the XGMAC clock is not yet aligned
+				 * to wall time, so captures far from a second
+				 * boundary are normal and must not be counted as
+				 * glitches.
+				 *
+				 * Once aux_ts_was_synced is true (a prior capture
+				 * was within SYN_PTP_PPS_BOUNDARY_THRESHOLD_NS of
+				 * a second boundary), any capture far from the
+				 * boundary is logged as a possible spurious GPIO
+				 * glitch, counted, and skipped (not delivered to
+				 * ts2phc).
+				 */
+				dist = (nsec > 500000000U) ? (1000000000U - nsec) : nsec;
 
-			if (dist <= SYN_PTP_PPS_BOUNDARY_THRESHOLD_NS) {
-				ptp_priv->aux_ts_was_synced = true;
-			} else if (ptp_priv->aux_ts_was_synced) {
-				dev_dbg(ptp_priv->dev,
-					"PPS glitch: ts=%u.%09u dist=%u ns from boundary, skipped\n",
-					sec, nsec, dist);
-				ptp_priv->aux_ts_glitch++;
-				spin_unlock_irqrestore(&ptp_priv->lock, flags);
-				continue;
+				if (dist <= SYN_PTP_PPS_BOUNDARY_THRESHOLD_NS) {
+					ptp_priv->aux_ts_was_synced = true;
+				} else if (ptp_priv->aux_ts_was_synced) {
+					dev_dbg(ptp_priv->dev,
+						"PPS glitch: ts=%u.%09u dist=%u ns from boundary, skipped\n",
+						sec, nsec, dist);
+					ptp_priv->aux_ts_glitch++;
+					continue;
+				}
+
+				ts[num_ts].sec = sec;
+				ts[num_ts].nsec = nsec;
+				num_ts++;
+				ptp_priv->aux_ts_hw_count++;
 			}
 		} else {
 			/*
@@ -1206,27 +1281,40 @@ static irqreturn_t qcom_nss_ptp_irq_handler_thread(int irq, void *priv)
 			 * The lock is already held; call the lock-free helper.
 			 */
 			__syn_ptp_read_sys_time_locked(mac_base, &sec, &nsec);
+			ts[0].sec = sec;
+			ts[0].nsec = nsec;
+			num_ts = 1;
 			ptp_priv->aux_ts_sw_fallback++;
 		}
 
 		spin_unlock_irqrestore(&ptp_priv->lock, flags);
 
-		/*
-		 * Deliver external timestamp event to the PTP subsystem.
-		 * ts2phc reads this via read(fd, &event, sizeof(event)) on the
-		 * PHC fd and uses it to compute the offset between PHY and
-		 * this XGMAC's RTC.
-		 */
-		event.type      = PTP_CLOCK_EXTTS;
-		event.index     = 0;
-		event.timestamp = (u64)sec * NSEC_PER_SEC + nsec;
-		ptp_clock_event(ptp_priv->clock, &event);
+		/* Every hardware entry was skipped as a glitch */
+		if (!num_ts)
+			continue;
 
 		/*
-		 * Report the first delivered timestamp to the PPS_IN callback,
-		 * converted from the PHC timescale (TAI) to UTC. Done while
-		 * pps_list_lock is held so ptp_priv->dev is still valid for
-		 * the debug message.
+		 * Deliver one external timestamp event per entry, oldest
+		 * first, to the PTP subsystem. ts2phc reads these via
+		 * read(fd, &event, sizeof(event)) on the PHC fd and uses them
+		 * to compute the offset between PHY and this XGMAC's RTC.
+		 */
+		for (i = 0; i < num_ts; i++) {
+			event.type      = PTP_CLOCK_EXTTS;
+			event.index     = 0;
+			event.timestamp = (u64)ts[i].sec * NSEC_PER_SEC + ts[i].nsec;
+			ptp_clock_event(ptp_priv->clock, &event);
+		}
+
+		/* The newest entry belongs to the PPS edge that raised this IRQ */
+		sec = ts[num_ts - 1].sec;
+		nsec = ts[num_ts - 1].nsec;
+
+		/*
+		 * Report the newest timestamp of the first delivering instance
+		 * to the PPS_IN callback, converted from the PHC timescale
+		 * (TAI) to UTC. Done while pps_list_lock is held so
+		 * ptp_priv->dev is still valid for the debug message.
 		 */
 		if (!cb_ts_valid) {
 			cb_utc_sec = syn_ptp_tai_to_utc_sec(sec);
@@ -1237,9 +1325,10 @@ static irqreturn_t qcom_nss_ptp_irq_handler_thread(int irq, void *priv)
 		}
 
 		dev_dbg(ptp_priv->dev,
-			"PPS captured at %u.%09u (%s timestamp, hw=%u sw=%u missed=%u)\n",
+			"PPS captured at %u.%09u (%s timestamp, %u delivered, hw=%u sw=%u missed=%u)\n",
 			sec, nsec,
 			use_hw_ts ? "hardware" : "software",
+			num_ts,
 			ptp_priv->aux_ts_hw_count,
 			ptp_priv->aux_ts_sw_fallback,
 			ptp_priv->aux_ts_missed);
@@ -1491,6 +1580,15 @@ static struct syn_ptp_platform_mgr *syn_ptp_platform_mgr_get(struct platform_dev
 		}
 	}
 
+	/*
+	 * Default the PPE PPS_IN source to the input PPS (pps_in_sel = 0) so
+	 * the hardware matches the cached external_phy pps_in_source.
+	 */
+	if (mgr->platform == PLATFORM_IPQ52XX || mgr->platform == PLATFORM_IPQ96XX) {
+		if (syn_ptp_ppe_pps_in_sel_set(mgr, 0))
+			dev_warn(&pdev->dev, "Failed to reset PPE pps_in_sel\n");
+	}
+
 	g_platform_mgr = mgr;
 
 	/* Store platform manager in device driver data for sysfs access */
@@ -1552,6 +1650,27 @@ static void syn_ptp_platform_mgr_put(void)
 }
 
 /*
+ * syn_ptp_pps_in_source_name()
+ *	Return the debugfs name of a PPS_IN source (SYN_PTP_PPS_IN_SRC_*)
+ */
+static const char *syn_ptp_pps_in_source_name(u32 source)
+{
+	switch (source) {
+	case SYN_PTP_PPS_IN_SRC_EXT_PHY:
+	case 3:		/* TCSR value 3 is also decoded as external PHY */
+		return "external_phy";
+	case SYN_PTP_PPS_IN_SRC_PON_MAC:
+		return "pon_mac";
+	case SYN_PTP_PPS_IN_SRC_INT_PHY:
+		return "internal_phy";
+	case SYN_PTP_PPS_IN_SRC_XGMAC:
+		return "xgmac";
+	default:
+		return "unknown";
+	}
+}
+
+/*
  * pps_in_source_show()
  *	Show current PPS_IN source selection via debugfs
  *
@@ -1563,29 +1682,14 @@ static void syn_ptp_platform_mgr_put(void)
 static int pps_in_source_show(struct seq_file *m, void *v)
 {
 	struct syn_ptp_platform_mgr *mgr = g_platform_mgr;
-	const char *source_str;
 
-	if (!mgr || mgr->platform != PLATFORM_IPQ52XX) {
+	if (!mgr || (mgr->platform != PLATFORM_IPQ52XX &&
+		     mgr->platform != PLATFORM_IPQ96XX)) {
 		seq_printf(m, "Not available on this platform\n");
 		return 0;
 	}
 
-	switch (mgr->pps_in_source) {
-	case 0:
-	case 3:
-		source_str = "external_phy";
-		break;
-	case 1:
-		source_str = "pon_mac";
-		break;
-	case 2:
-		source_str = "internal_phy";
-		break;
-	default:
-		source_str = "unknown";
-	}
-
-	seq_printf(m, "%s\n", source_str);
+	seq_printf(m, "%s\n", syn_ptp_pps_in_source_name(mgr->pps_in_source));
 	return 0;
 }
 
@@ -1602,7 +1706,16 @@ static int pps_in_source_open(struct inode *inode, struct file *file)
  * pps_in_source_write()
  *	Write callback for pps_in_source debugfs file
  *
- * Valid values: "external_phy", "pon_mac", "internal_phy"
+ * Valid values:
+ *   "external_phy" - external PHY PPS input (IPQ52XX and IPQ96XX)
+ *   "pon_mac"      - PON MAC PPS input (IPQ52XX only, via TCSR)
+ *   "internal_phy" - internal PHY PPS input (IPQ52XX only, via TCSR)
+ *   "xgmac"        - PPE XGMAC port PPS output, for XGMAC to XGMAC
+ *                    synchronization by ts2phc (IPQ52XX and IPQ96XX)
+ *
+ * "xgmac" sets PPE pps_ctrl.pps_in_sel to 1 and leaves the TCSR PPS_IN
+ * register untouched; every other source programs TCSR (IPQ52XX) and
+ * sets pps_in_sel to 0.
  */
 static ssize_t pps_in_source_write(struct file *file, const char __user *user_buf,
 				    size_t count, loff_t *ppos)
@@ -1611,11 +1724,10 @@ static ssize_t pps_in_source_write(struct file *file, const char __user *user_bu
 	char buf[32];
 	size_t len;
 	u32 value;
+	int ret;
 
-	if (!mgr || mgr->platform != PLATFORM_IPQ52XX)
-		return -ENODEV;
-
-	if (!mgr->tcsr_pps_in)
+	if (!mgr || (mgr->platform != PLATFORM_IPQ52XX &&
+		     mgr->platform != PLATFORM_IPQ96XX))
 		return -ENODEV;
 
 	len = min(count, sizeof(buf) - 1);
@@ -1630,26 +1742,42 @@ static ssize_t pps_in_source_write(struct file *file, const char __user *user_bu
 
 	/* Parse input string */
 	if (strcmp(buf, "external_phy") == 0)
-		value = 0;
-	else if (strcmp(buf, "pon_mac") == 0)
-		value = 1;
-	else if (strcmp(buf, "internal_phy") == 0)
-		value = 2;
+		value = SYN_PTP_PPS_IN_SRC_EXT_PHY;
+	else if (strcmp(buf, "pon_mac") == 0 && mgr->tcsr_pps_in)
+		value = SYN_PTP_PPS_IN_SRC_PON_MAC;
+	else if (strcmp(buf, "internal_phy") == 0 && mgr->tcsr_pps_in)
+		value = SYN_PTP_PPS_IN_SRC_INT_PHY;
+	else if (strcmp(buf, "xgmac") == 0)
+		value = SYN_PTP_PPS_IN_SRC_XGMAC;
 	else {
-		pr_err("PPS_IN source: invalid value '%s'. Valid values: external_phy, pon_mac, internal_phy\n",
-		       buf);
+		pr_err("PPS_IN source: invalid value '%s'. Valid values: external_phy, %sxgmac\n",
+		       buf, mgr->tcsr_pps_in ? "pon_mac, internal_phy, " : "");
 		return -EINVAL;
 	}
 
-	/* Write to TCSR PPS_IN register */
-	writel(value, mgr->tcsr_pps_in);
+	if (value == SYN_PTP_PPS_IN_SRC_XGMAC) {
+		/* Take PPS_IN from the PPE XGMAC port PPS output */
+		ret = syn_ptp_ppe_pps_in_sel_set(mgr, 1);
+	} else {
+		/* Write to TCSR PPS_IN register (IPQ52XX only) */
+		if (mgr->tcsr_pps_in)
+			writel(value, mgr->tcsr_pps_in);
+
+		/* Take PPS_IN from the input PPS */
+		ret = syn_ptp_ppe_pps_in_sel_set(mgr, 0);
+	}
+
+	if (ret) {
+		pr_err("PPS_IN source: failed to set PPE pps_in_sel for %s: %d\n",
+		       buf, ret);
+		return ret;
+	}
 
 	/* Update cached value */
 	mgr->pps_in_source = value;
 
 	pr_info("PPS_IN source set to %s (value=%u)\n",
-		value == 0 ? "external_phy" :
-		value == 1 ? "pon_mac" : "internal_phy", value);
+		syn_ptp_pps_in_source_name(value), value);
 
 	return count;
 }
@@ -2054,7 +2182,7 @@ static int syn_ptp_stats_show(struct seq_file *m, void *v)
 
 	/* Auxiliary Timestamp Statistics (for ts2phc PHY→XGMAC sync) */
 	seq_printf(m, "Auxiliary Timestamp Statistics:\n");
-	seq_printf(m, "  Hardware captures (ATSEN0 FIFO): %u\n",
+	seq_printf(m, "  Hardware captures delivered (per ATSEN0 FIFO entry): %u\n",
 		   ptp_priv->aux_ts_hw_count);
 	seq_printf(m, "  Software fallbacks (FIFO empty): %u\n",
 		   ptp_priv->aux_ts_sw_fallback);
@@ -2185,14 +2313,18 @@ static int syn_ptp_debugfs_init(struct syn_ptp_priv *ptp_priv)
 			dev_warn(ptp_priv->dev, "Failed to create pps_out_mode debugfs file\n");
 		}
 
-		/* Create IPQ52XX-specific files */
-		if (ptp_priv->platform_mgr->platform == PLATFORM_IPQ52XX) {
+		/* PPS_IN source selection (TCSR on IPQ52XX, PPE pps_in_sel on both) */
+		if (ptp_priv->platform_mgr->platform == PLATFORM_IPQ52XX ||
+		    ptp_priv->platform_mgr->platform == PLATFORM_IPQ96XX) {
 			pps_in_dentry = debugfs_create_file("pps_in_source", 0644, g_ptp_debugfs_dir,
 							    NULL, &pps_in_source_fops);
 			if (!pps_in_dentry) {
 				dev_warn(ptp_priv->dev, "Failed to create pps_in_source debugfs file\n");
 			}
+		}
 
+		/* Create IPQ52XX-specific files */
+		if (ptp_priv->platform_mgr->platform == PLATFORM_IPQ52XX) {
 			pps_out_dentry = debugfs_create_file("pps_out_source", 0644, g_ptp_debugfs_dir,
 							     NULL, &pps_out_source_fops);
 			if (!pps_out_dentry) {
@@ -2802,6 +2934,16 @@ static void syn_ptp_drain_tx_fifo(struct syn_ptp_priv *ptp_priv)
 	status = hal_read_reg(mac_base, SYN_MAC_TS_STATUS);
 	num_ts = (status & SYN_MAC_TS_STATUS_TTSNS_MASK) >> SYN_MAC_TS_STATUS_TTSNS_SHIFT;
 
+	/*
+	 * ATSSTM is clear-on-read; latch it so the PPS_IN handler still
+	 * accounts for the missed auxiliary snapshot.
+	 */
+	if ((status & SYN_MAC_TS_STATUS_ATSSTM) && ptp_priv->pps_enabled)
+		ptp_priv->aux_ts_stm_pending = true;
+
+	/* TTSNS is 5 bits wide, never read beyond the FIFO depth */
+	num_ts = min_t(u32, num_ts, SYN_MAC_PTP_TXTS_FIFO_NUM);
+
 	if (num_ts == 0) {
 		spin_unlock_irqrestore(&ptp_priv->lock, flags);
 		return;
@@ -2821,9 +2963,15 @@ static void syn_ptp_drain_tx_fifo(struct syn_ptp_priv *ptp_priv)
 	for (i = 0; i < num_ts && valid_count < SYN_MAC_PTP_TXTS_FIFO_NUM; i++) {
 		u32 nsec, sec, pkt_id;
 
+		/*
+		 * Read order per Databook 4.10a 11.1.415
+		 * (MAC_Tx_Timestamp_Status_PktID): PKTID, NSECS, then SECS.
+		 * All three advance to the next FIFO entry when SECS is read,
+		 * so SECS must be read last.
+		 */
 		pkt_id = hal_read_reg(mac_base, SYN_MAC_TX_TS_STATUS_PKTID) & 0x3FF;
-		sec = hal_read_reg(mac_base, SYN_MAC_TX_TS_STATUS_SECS);
 		nsec = hal_read_reg(mac_base, SYN_MAC_TX_TS_STATUS_NSECS);
+		sec = hal_read_reg(mac_base, SYN_MAC_TX_TS_STATUS_SECS);
 
 		/* Check for missed timestamp flag (bit 31) */
 		if (nsec & SYN_MAC_TX_TS_STATUS_TXTSSMIS) {
@@ -2877,14 +3025,107 @@ static void syn_ptp_drain_tx_fifo(struct syn_ptp_priv *ptp_priv)
 	spin_unlock_irqrestore(&ptp_priv->tx_ts_lock, flags);
 }
 
+/* Shared TX timestamp wait deadline, one per CPU (NAPI runs per CPU) */
+static DEFINE_PER_CPU(ktime_t, syn_ptp_txts_deadline);
+
+/*
+ * syn_ptp_tx_ts_wait_deadline()
+ *	Get the TX timestamp wait deadline shared by the current batch
+ *
+ * TX completion looks up timestamps packet by packet within one NAPI
+ * poll. A per-lookup deadline would let a batch of misses busy-wait
+ * SYN_MAC_PTP_TXTS_POLL_US for each packet (up to the 512-packet NAPI
+ * budget). Instead every lookup on this CPU reuses the same deadline
+ * until SYN_MAC_PTP_TXTS_WAIT_WINDOW_US after it expired, which bounds
+ * the busy-wait to SYN_MAC_PTP_TXTS_POLL_US per batch.
+ *
+ * this_cpu_read()/this_cpu_write() are preempt-safe; a migration between
+ * them from process context only stores the deadline in another CPU's
+ * slot and does not break the bound.
+ */
+static ktime_t syn_ptp_tx_ts_wait_deadline(void)
+{
+	ktime_t now = ktime_get();
+	ktime_t deadline = this_cpu_read(syn_ptp_txts_deadline);
+
+	if (ktime_after(now, ktime_add_us(deadline, SYN_MAC_PTP_TXTS_WAIT_WINDOW_US))) {
+		deadline = ktime_add_us(now, SYN_MAC_PTP_TXTS_POLL_US);
+		this_cpu_write(syn_ptp_txts_deadline, deadline);
+	}
+
+	return deadline;
+}
+
+/*
+ * syn_ptp_tx_ts_wait()
+ *	Wait for the TX timestamp FIFO to become non-empty
+ *
+ * Polls only the TTSNS level in MAC_Timestamp_Status so that the full
+ * FIFO drain is done only once an entry is available.
+ *
+ * Returns: true if the FIFO holds an entry, false once @deadline passed.
+ */
+static bool syn_ptp_tx_ts_wait(struct syn_ptp_priv *ptp_priv, ktime_t deadline)
+{
+	void __iomem *mac_base = ptp_priv->shd->nghd.mac_base;
+	unsigned long flags;
+	u32 status;
+
+	while (ktime_before(ktime_get(), deadline)) {
+		udelay(1);
+
+		spin_lock_irqsave(&ptp_priv->lock, flags);
+		status = hal_read_reg(mac_base, SYN_MAC_TS_STATUS);
+
+		/* ATSSTM is clear-on-read, see syn_ptp_drain_tx_fifo() */
+		if ((status & SYN_MAC_TS_STATUS_ATSSTM) && ptp_priv->pps_enabled)
+			ptp_priv->aux_ts_stm_pending = true;
+		spin_unlock_irqrestore(&ptp_priv->lock, flags);
+
+		if (status & SYN_MAC_TS_STATUS_TTSNS_MASK)
+			return true;
+	}
+
+	return false;
+}
+
+/*
+ * syn_ptp_tx_ts_find()
+ *	Find the queue slot holding the TX timestamp for a packet ID
+ *
+ * Called with tx_ts_lock held. Returns the slot index or -1 if not queued.
+ */
+static int syn_ptp_tx_ts_find(struct syn_ptp_priv *ptp_priv, u16 pkt_id)
+{
+	int slot = pkt_id % SYN_MAC_PTP_TXTS_FIFO_NUM;
+	int i;
+
+	if (ptp_priv->tx_ts_queue[slot].valid &&
+	    ptp_priv->tx_ts_queue[slot].pkt_id == pkt_id)
+		return slot;
+
+	/* Not in preferred slot, search the entire queue */
+	for (i = 0; i < SYN_MAC_PTP_TXTS_FIFO_NUM; i++) {
+		if (ptp_priv->tx_ts_queue[i].valid &&
+		    ptp_priv->tx_ts_queue[i].pkt_id == pkt_id)
+			return i;
+	}
+
+	return -1;
+}
+
 /*
  * syn_ptp_get_tx_hwtstamp_by_id()
  *	Retrieve TX timestamp by packet ID
  *
  * This function looks up a TX timestamp in the software queue by packet ID.
  * It first drains any pending timestamps from the hardware FIFO, then
- * searches for a matching packet ID. Stale timestamps (older than 100ms)
- * are automatically discarded.
+ * searches for a matching packet ID. If it has not been captured yet, the
+ * FIFO level is polled and the FIFO drained again once it holds an entry.
+ * The SYN_MAC_PTP_TXTS_POLL_US wait budget is shared by all lookups on this
+ * CPU within one TX completion batch (see syn_ptp_tx_ts_wait_deadline()),
+ * so a NAPI poll full of misses busy-waits at most that long in total.
+ * Stale timestamps (older than 100ms) are automatically discarded.
  *
  * @shd: Pointer to syn_hal_dev structure
  * @pkt_id: 10-bit packet ID (1-1023) to match
@@ -2898,11 +3139,11 @@ int syn_ptp_get_tx_hwtstamp_by_id(struct syn_hal_dev *shd,
 {
 	struct syn_ptp_priv *ptp_priv = shd->ptp_priv;
 	unsigned long flags;
-	int slot = pkt_id % SYN_MAC_PTP_TXTS_FIFO_NUM;
+	ktime_t deadline = 0;
+	int slot;
 	ktime_t now;
 	s64 age_ms;
 	bool found = false;
-	int i;
 
 	if (!ptp_priv || ptp_priv->tstamp_config.tx_type == HWTSTAMP_TX_OFF)
 		return -ENODEV;
@@ -2911,23 +3152,28 @@ int syn_ptp_get_tx_hwtstamp_by_id(struct syn_hal_dev *shd,
 	syn_ptp_drain_tx_fifo(ptp_priv);
 
 	spin_lock_irqsave(&ptp_priv->tx_ts_lock, flags);
+	slot = syn_ptp_tx_ts_find(ptp_priv, pkt_id);
 
-	/* Check if we have a valid timestamp for this packet ID */
-	if (!ptp_priv->tx_ts_queue[slot].valid ||
-	    ptp_priv->tx_ts_queue[slot].pkt_id != pkt_id) {
-		/* Not in preferred slot, search the entire queue */
-		for (i = 0; i < SYN_MAC_PTP_TXTS_FIFO_NUM; i++) {
-			if (ptp_priv->tx_ts_queue[i].valid &&
-			    ptp_priv->tx_ts_queue[i].pkt_id == pkt_id) {
-				slot = i;
-				break;
-			}
+	/*
+	 * TX completion may run before the MAC has captured the timestamp,
+	 * wait briefly for it to reach the hardware FIFO. The wait deadline
+	 * is shared by the whole TX completion batch on this CPU, and is only
+	 * fetched on a miss so that hits do not start a new budget.
+	 */
+	if (slot < 0)
+		deadline = syn_ptp_tx_ts_wait_deadline();
+	while (slot < 0) {
+		spin_unlock_irqrestore(&ptp_priv->tx_ts_lock, flags);
+		if (!syn_ptp_tx_ts_wait(ptp_priv, deadline)) {
+			spin_lock_irqsave(&ptp_priv->tx_ts_lock, flags);
+			break;
 		}
+		syn_ptp_drain_tx_fifo(ptp_priv);
+		spin_lock_irqsave(&ptp_priv->tx_ts_lock, flags);
+		slot = syn_ptp_tx_ts_find(ptp_priv, pkt_id);
 	}
 
-	if (ptp_priv->tx_ts_queue[slot].valid &&
-	    ptp_priv->tx_ts_queue[slot].pkt_id == pkt_id) {
-
+	if (slot >= 0) {
 		/* Check if timestamp is stale (older than 100ms) */
 		now = ktime_get();
 		age_ms = ktime_ms_delta(now, ptp_priv->tx_ts_queue[slot].capture_time);

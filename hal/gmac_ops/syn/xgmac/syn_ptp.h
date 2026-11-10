@@ -33,6 +33,23 @@ enum platform_type {
 };
 
 /*
+ * PPS_IN source selection, cached in syn_ptp_platform_mgr.pps_in_source
+ * and selected via the pps_in_source debugfs file.
+ *
+ * EXT_PHY, PON_MAC and INT_PHY are the IPQ52XX ToP TCSR PPS_IN register
+ * values (TCSR value 3 is also decoded as external PHY); they select the
+ * PPE input PPS (PPE pps_ctrl.pps_in_sel = 0).
+ *
+ * XGMAC is a software-only value, never written to TCSR: it selects the
+ * PPE port output PPS as the PPS_IN source (PPE pps_ctrl.pps_in_sel = 1),
+ * used when ts2phc synchronizes one XGMAC RTC from another XGMAC.
+ */
+#define SYN_PTP_PPS_IN_SRC_EXT_PHY	0
+#define SYN_PTP_PPS_IN_SRC_PON_MAC	1
+#define SYN_PTP_PPS_IN_SRC_INT_PHY	2
+#define SYN_PTP_PPS_IN_SRC_XGMAC	4
+
+/*
  * Platform PTP Manager (Singleton)
  * Manages shared platform-level PTP resources (GPIO, interrupts, TCSR)
  * that are common across all XGMAC instances on the board
@@ -86,7 +103,7 @@ struct syn_ptp_platform_mgr {
 	/* IPQ52XX-specific TCSR registers and routing */
 	void __iomem *tcsr_pps_in;	/* TCSR PPS_IN register mapping */
 	void __iomem *tcsr_pps_out;	/* TCSR PPS_OUT register mapping */
-	u32 pps_in_source;		/* PPS_IN source selection (0-3) */
+	u32 pps_in_source;		/* PPS_IN source (SYN_PTP_PPS_IN_SRC_*) */
 	u32 pps_out_source;		/* PPS_OUT source selection (0-1) */
 
 	/* SPARE2 register for PPS output enable control */
@@ -159,11 +176,12 @@ struct syn_ptp_priv {
 	u32 rx_ts_filtered;		/* Packets filtered out (not timestamped) */
 
 	/* Auxiliary (external) timestamp statistics for ts2phc PHY→XGMAC sync */
-	u32 aux_ts_hw_count;		/* PPS edges captured by hardware FIFO */
+	u32 aux_ts_hw_count;		/* Hardware FIFO entries delivered as EXTTS events */
 	u32 aux_ts_sw_fallback;		/* Fallbacks to software timestamp (FIFO empty) */
 	u32 aux_ts_missed;		/* FIFO overflow: ATSSTM bit set */
 	u32 aux_ts_glitch;		/* PPS captures far from second boundary after sync */
 	bool aux_ts_was_synced;		/* True once a hw ts was seen near a second boundary */
+	bool aux_ts_stm_pending;	/* ATSSTM consumed by a non-PPS TS_STATUS read */
 
 	/* Debugfs support */
 	struct dentry *ptp_dentry;	/* PTP debugfs entry */
